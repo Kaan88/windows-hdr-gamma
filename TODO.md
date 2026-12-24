@@ -41,6 +41,20 @@ display, and reverses this when the exe exits.
   of the slider.
 - A few Edge test runs timed out before patching; cause unknown.
 
+## Screen capture with the patch on (measured on a grey ramp, 2026-12-25)
+
+- Floating-point capture (Desktop Duplication, Windows.Graphics.Capture) holds
+  gamma 2.2 values, the same for DWM-drawn windows and for Edge. A capture tool
+  that encodes them with the sRGB curve gets dark shadows (32 becomes 26, 8
+  becomes 2). It has to encode with `x^(1/2.2)`; that gives the exact values.
+- GDI capture is right for DWM-drawn windows. For a browser with the fix it is
+  too bright and clipped from about 62% grey up (128 becomes 202, 192 becomes
+  255), because the browser now always presents as HDR. Not repairable after
+  the fact; such tools need floating-point capture for the browser.
+- Not measured with `--nits` or `--brightness` set.
+- Planned: publish gamma, brightness and DWM's process ID in a volatile `HKLM`
+  key for capture tools (mdcap) to read.
+
 ## Not tested
 
 - On a real desktop: the tray menu is now built when it is opened; a failed HDR
@@ -48,5 +62,5 @@ display, and reverses this when the exe exits.
 - Two instances of one browser at once (unit tests only).
 - Brave and Vivaldi.
 - Protected (DRM) video.
-- Screenshots, screen sharing and capture of HDR browser windows.
+- Screen sharing and recording of HDR browser windows.
 - An SDR display next to an HDR one.
