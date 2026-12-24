@@ -69,6 +69,30 @@ impl Drop for QuitOnDrop {
 }
 
 const TOOLTIP: &str = "dwm_eotf_rs";
+const HDR_RETRY_DELAY: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct Hdr {
+    active: Option<bool>,
+    retry_at: Option<Instant>,
+}
+
+impl Hdr {
+    /// Keep the last reading while Windows is changing displays.
+    fn update(&mut self, reading: Result<bool>, now: Instant) -> Result<bool> {
+        let active = reading.inspect_err(|_| self.retry_at = Some(now + HDR_RETRY_DELAY))?;
+        self.retry_at = None;
+        Ok(self.active.replace(active) != Some(active))
+    }
+
+    fn next_retry(&self, dwm: Option<Instant>) -> Option<(Instant, Event)> {
+        self.retry_at
+            .map(|at| (at, Event::DisplayChange))
+            .into_iter()
+            .chain(dwm.map(|at| (at, Event::Retry)))
+            .min_by_key(|(at, _)| *at)
+    }
+}
 
 /// The running DWM, with everything that is needed to patch it.
 struct RealDwm {
@@ -119,7 +143,7 @@ struct TrayState {
     mode: Event,
     mpo: bool,
     reg: bool,
-    sdr: bool,
+    hdr: Hdr,
     args: Args,
     browsers: Arc<Mutex<Status>>,
 }
@@ -221,10 +245,11 @@ impl TrayController {
         Ok(())
     }
 
-    /// Brings DWM to the selected mode. This restarts DWM in any case.
+    /// Brings DWM to the selected mode once the display state is known.
     fn apply(&mut self) -> Result<()> {
         let gamma = match self.state.mode {
-            Event::SetGamma(_) if self.state.sdr => {
+            Event::SetGamma(_) if self.state.hdr.active.is_none() => return Ok(()),
+            Event::SetGamma(_) if self.state.hdr.active == Some(false) => {
                 warn!("HDR is disabled, DWM will not be patched!");
                 None
             }
@@ -311,15 +336,13 @@ impl TrayController {
     }
 
     fn on_display_change(&mut self) -> Result<()> {
-        let sdr = !winapi::is_hdr_active()?;
-
-        if sdr != self.state.sdr {
-            debug!("HDR was {}", if sdr { "disabled" } else { "enabled" });
-            self.state.sdr = sdr;
-
-            if let Event::SetGamma(_) = self.state.mode {
-                self.apply()?;
-            }
+        if self
+            .state
+            .hdr
+            .update(winapi::is_hdr_active(), Instant::now())?
+            && matches!(self.state.mode, Event::SetGamma(_))
+        {
+            self.apply()?;
         }
 
         Ok(())
@@ -327,7 +350,7 @@ impl TrayController {
 
     /// The next event, which is a retry once a failed change is due for one.
     fn next_event(&self) -> Option<Event> {
-        let Some(retry_at) = self.dwm.retry_at() else {
+        let Some((retry_at, retry)) = self.state.hdr.next_retry(self.dwm.retry_at()) else {
             return self.rx.recv().ok();
         };
 
@@ -336,7 +359,7 @@ impl TrayController {
             .recv_timeout(retry_at.saturating_duration_since(Instant::now()))
         {
             Ok(event) => Some(event),
-            Err(RecvTimeoutError::Timeout) => Some(Event::Retry),
+            Err(RecvTimeoutError::Timeout) => Some(retry),
             Err(RecvTimeoutError::Disconnected) => None,
         }
     }
@@ -393,11 +416,12 @@ pub fn run_in_tray(args: Args) -> Result<()> {
     let browsers_tx = tx.clone();
     let dwm_tx = tx.clone();
 
+    tx.send(Event::DisplayChange)?;
     if !args.skip_patching {
         tx.send(Event::SetGamma(args.gamma))?;
     }
 
-    // Order makes sure initial SetGamma gets processed before any DisplayChange
+    // Later display changes follow the initial selection.
     std::thread::spawn(move || run_watcher_window(watcher_tx));
 
     let browsers = Arc::new(Mutex::new(Status::default()));
@@ -416,7 +440,7 @@ pub fn run_in_tray(args: Args) -> Result<()> {
         mode: Event::SetSRGB,
         mpo: registry::is_mpo_enabled()?,
         reg: startup::is_registered()?,
-        sdr: !winapi::is_hdr_active()?,
+        hdr: Hdr::default(),
         args,
         browsers,
     };
@@ -481,6 +505,27 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PeekMessageA};
 
     use super::*;
+
+    #[test]
+    fn a_failed_hdr_query_is_retried_even_at_startup() {
+        let mut hdr = Hdr::default();
+        let now = Instant::now();
+        let failure = || Err(anyhow::anyhow!("display changing"));
+        assert!(hdr.update(failure(), now).is_err());
+        assert_eq!(hdr.active, None);
+        let due = now + HDR_RETRY_DELAY;
+        assert_eq!(hdr.next_retry(None), Some((due, Event::DisplayChange)));
+        assert_eq!(hdr.next_retry(Some(now)), Some((now, Event::Retry)));
+        assert_eq!(hdr.next_retry(Some(due)), Some((due, Event::DisplayChange)));
+
+        assert!(hdr.update(Ok(true), due).unwrap());
+        assert_eq!(hdr.next_retry(None), None);
+        assert!(hdr.update(failure(), due).is_err());
+        assert_eq!(hdr.active, Some(true));
+        assert!(!hdr.update(Ok(true), due).unwrap());
+        assert_eq!(hdr.next_retry(Some(due)), Some((due, Event::Retry)));
+        assert!(hdr.update(Ok(false), due).unwrap());
+    }
 
     /// A thread with a message loop that reports when the loop ended.
     fn message_loop() -> (u32, Receiver<()>) {

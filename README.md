@@ -65,7 +65,7 @@ By default, the app runs in system tray, where you can toggle patch as needed as
 
 When it launches, it will wait a few seconds (specified by `-w` option) before inital patching to avoid problems in some edge cases.
 
-The app listens to Windows' WM_DISPLAYCHANGE messages to toggle the patch when HDR is enabled/disabled.
+The app listens to Windows' WM_DISPLAYCHANGE messages to toggle the patch when HDR is enabled/disabled. If Windows cannot report the HDR state, the app checks again every five seconds. It waits for the first successful check before patching.
 
 The patch lives in the memory of DWM, so it is lost when DWM is restarted by something else (a crash, a graphics driver update). The app notices that and patches the new DWM. If DWM stops again right after being patched, it gives up after the second time, until you select a mode in the menu.
 

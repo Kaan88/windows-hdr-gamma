@@ -33,7 +33,6 @@ display, and reverses this when the exe exits.
 
 ## Open faults (from the audit, none blocking)
 
-- A failed HDR query is not retried.
 - The tray menu is rebuilt while it is open.
 - Debug builds can crash on unaligned reads (`dxcontainer.rs:60, 72, 179, 206`).
 - `-c` mode ignores the HDR state; `-i` changes 157 shaders; `--nits` goes
