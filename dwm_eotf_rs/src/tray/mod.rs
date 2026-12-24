@@ -48,7 +48,6 @@ enum Event {
     ToggleStartup,
     ToggleMpo,
     ToggleBrowsers,
-    BrowserStatus,
     Exit,
     DisplayChange,
     /// The DWM with this PID ended.
@@ -236,7 +235,6 @@ impl TrayController {
             None => TOOLTIP.into(),
         };
 
-        self.tray_icon.set_menu(&self.state.build_menu())?;
         self.tray_icon.set_icon(icon_variant)?;
         if tooltip != self.tooltip {
             self.tray_icon.set_tooltip(&tooltip)?;
@@ -376,10 +374,12 @@ impl TrayController {
                 Event::ToggleStartup => self.on_toggle_startup(),
                 Event::ToggleMpo => self.on_toggle_mpo(),
                 Event::ToggleBrowsers => self.on_toggle_browsers(),
-                Event::BrowserStatus => Ok(()),
-                Event::RightClick | Event::LeftClick => {
-                    self.tray_icon.show_menu().map_err(Into::into)
-                }
+                // show_menu posts a message. Keep this menu until the next click.
+                Event::RightClick | Event::LeftClick => self
+                    .tray_icon
+                    .set_menu(&self.state.build_menu())
+                    .and_then(|()| self.tray_icon.show_menu())
+                    .map_err(Into::into),
                 Event::DisplayChange => self.on_display_change(),
                 Event::DwmExited(pid) => self.dwm.on_exit(pid, Instant::now()),
                 Event::Retry => self.dwm.retry(Instant::now()),
@@ -413,7 +413,6 @@ pub fn run_in_tray(args: Args) -> Result<()> {
 
     let (tx, rx) = mpsc::channel::<Event>();
     let watcher_tx = tx.clone();
-    let browsers_tx = tx.clone();
     let dwm_tx = tx.clone();
 
     tx.send(Event::DisplayChange)?;
@@ -453,7 +452,6 @@ pub fn run_in_tray(args: Args) -> Result<()> {
         .tooltip(TOOLTIP)
         .on_right_click(Event::RightClick)
         .on_click(Event::LeftClick)
-        .menu(tray_state.build_menu())
         .build()?;
 
     let tray_controller = TrayController {
@@ -468,7 +466,6 @@ pub fn run_in_tray(args: Args) -> Result<()> {
             *browsers_shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner) = status;
-            browsers_tx.send(Event::BrowserStatus).ok();
         }),
     };
 
@@ -505,6 +502,25 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PeekMessageA};
 
     use super::*;
+
+    #[test]
+    fn browser_status_changes_show_up_on_the_next_menu() {
+        use clap::Parser;
+
+        let state = TrayState {
+            mode: Event::SetSRGB,
+            mpo: true,
+            reg: false,
+            hdr: Hdr::default(),
+            args: Args::parse_from(["dwm_eotf_rs"]),
+            browsers: Arc::default(),
+        };
+        let open = state.build_menu();
+        assert_eq!(state.browsers_label(), "Web Browsers");
+        state.browsers.lock().unwrap().active.push("Edge".into());
+        assert_ne!(state.build_menu(), open);
+        assert_eq!(state.browsers_label(), "Web Browsers (Edge)");
+    }
 
     #[test]
     fn a_failed_hdr_query_is_retried_even_at_startup() {
