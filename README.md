@@ -96,6 +96,8 @@ In tray mode, the context menu includes an "Autostart" checkable item that toggl
 
 It's possible to set a desired paper white brightness in nits using the `-n` option. `dwm_eotf_rs` takes the highest SDR content brightness value of all your active HDR displays (as set in Windows Settings) and calculates the scaling factor for EOTF. The program additionally patches "AlphaCorrectSDR", "BoostSDRLuminance" and similar shaders to fix UI transparancy issues introduced by brightness boosting.
 
+The app reads "SDR content brightness" when it patches DWM. After moving the Windows slider, select the same gamma again in the tray menu or repeat your `-c` command to recalculate the `--nits` factor. This restarts DWM.
+
 The `--brightness` option allows to set a brightness multiplier directly, but uses the math compatible with original `dwm_eotf` and might not be interpreted in terms of nits.
 
 ## Multi-Plane Overlay
@@ -128,6 +130,8 @@ To check if the installed version of a browser is supported, run `cargo run --re
 
 ## Whitelist
 By default, `dwm_eotf_rs` will patch a predefined set of shaders (and an extra set when using `--nits`/`--brightness` without `--no-alpha-fix`). It should cover most use cases, but it's possible to patch all shaders with same patterns with an `-i` flag.
+
+Use `-i` with care. On one Windows 11 build it changed 157 shaders. The count depends on the Windows build, and matches outside the whitelist may affect other content.
 
 ## Shader Dumping
 The app can dump DWM's shaders as DXBC files for research purposes. DXBC files can be disassembled using 3Dmigoto's `cmd_Decompiler` with `--disassemble-ms` flag.

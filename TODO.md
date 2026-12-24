@@ -33,12 +33,19 @@ display, and reverses this when the exe exits.
 
 ## Open faults (from the audit, none blocking)
 
-- `-c` mode ignores the HDR state; `-i` changes 157 shaders; `--nits` goes
-  stale when the SDR brightness slider moves.
+- `-c` mode patches DWM, and restarts it for that, also when HDR is off.
+  Skipping the patch then (commit `6229b3b` on branch `open-faults`) would
+  leave people without it who turn HDR on later. Needs a decision.
+- `--nits` goes stale when the SDR brightness slider moves. The README says how
+  to refresh it by hand; doing it automatically restarts DWM after every move
+  of the slider.
 - A few Edge test runs timed out before patching; cause unknown.
 
 ## Not tested
 
+- On a real desktop: the tray menu is now built when it is opened; a failed HDR
+  query at startup is retried after 5 s.
+- Two instances of one browser at once (unit tests only).
 - Brave and Vivaldi.
 - Protected (DRM) video.
 - Screenshots, screen sharing and capture of HDR browser windows.
