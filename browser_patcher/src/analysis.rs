@@ -68,6 +68,20 @@ pub fn parse_pure_gamma(transfer: &Transfer) -> Option<f32> {
     (gamma.is_finite() && gamma > 0.0 && pure_gamma(gamma) == *transfer).then_some(gamma)
 }
 
+/// Whether the numbers can be a transfer function at all. The gamut constant
+/// also follows other data in memory, which is then no color space.
+pub fn is_transfer(transfer: &Transfer) -> bool {
+    let number =
+        |index: usize| f32::from_le_bytes(transfer[index * 4..index * 4 + 4].try_into().unwrap());
+    let [g, a, b, c, d] = [0, 1, 2, 3, 4].map(number);
+    (0..7).all(|index| number(index).is_finite())
+        && g > 0.0
+        && a > 0.0
+        && c >= 0.0
+        && d >= 0.0
+        && a * d + b >= 0.0
+}
+
 /// One instruction that loads (part of) the sRGB transfer function.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Site {
@@ -587,5 +601,28 @@ pub(crate) mod tests {
         }
         assert_eq!(parse_pure_gamma(&SRGB_TRANSFER), None);
         assert_eq!(parse_pure_gamma(&[0; TRANSFER_LEN]), None);
+    }
+
+    #[test]
+    fn tells_transfer_functions_from_other_data() {
+        let transfer = |numbers: [f32; 7]| -> Transfer {
+            let bytes: Vec<u8> = numbers.iter().flat_map(|n| n.to_le_bytes()).collect();
+            bytes.try_into().unwrap()
+        };
+        assert!(is_transfer(&SRGB_TRANSFER));
+        assert!(is_transfer(&pure_gamma(2.2)));
+        assert!(is_transfer(&pure_gamma(1.0)), "linear");
+
+        // What was found in front of the gamut in a running Edge.
+        let tail = [-0.0016759932; 4];
+        for g in [-1.9041442, 2.8e19, f32::NAN, 1.1853942] {
+            assert!(!is_transfer(&transfer([
+                g, tail[0], tail[1], tail[2], tail[3], 0.0, 0.0
+            ])));
+        }
+        assert!(!is_transfer(&[0; TRANSFER_LEN]));
+        assert!(!is_transfer(&transfer([
+            0.0, 0.0, 0.0, 0.0, 0.0, 6e-44, 1e-44
+        ])));
     }
 }

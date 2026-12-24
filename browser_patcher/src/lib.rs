@@ -13,6 +13,15 @@
 //!   with the way Windows shows the window.
 //!
 //! Only the memory of these processes is changed, never a file on disk.
+//!
+//! Chromium has a switch of its own for the first half,
+//! `gfx::DisplayColorSpaces::srgb_is_gamma22`, which would need one byte in
+//! the main process and no change to the GPU process. It does not work here:
+//! only Chromium's own compositor acts on it, and on Windows the picture is
+//! handed to Windows layer by layer (delegated compositing). Measured on the
+//! screen with Chrome and Edge 159: with the switch set the curve stayed the
+//! original one. Chrome followed it when started with
+//! `--disable-features=DelegatedCompositing`, Edge not even then.
 
 mod analysis;
 mod output;
@@ -244,6 +253,9 @@ pub fn inspect() -> Result<Vec<Inspection>> {
 
                     process.for_each_color_space(|_, transfer| {
                         let transfer: analysis::Transfer = transfer.try_into().unwrap();
+                        if !analysis::is_transfer(&transfer) {
+                            return;
+                        }
                         let kind = if transfer == analysis::SRGB_TRANSFER {
                             Ok(None)
                         } else if let Some(gamma) = analysis::parse_pure_gamma(&transfer) {
