@@ -127,14 +127,7 @@ pub fn identity(pid: u32) -> Option<(u32, u64)> {
     let session = session_of(pid)?;
     let process = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
 
-    let mut created = FILETIME::default();
-    let mut unused = [FILETIME::default(); 3];
-    let [exited, kernel, user] = &mut unused;
-    unsafe { GetProcessTimes(process.handle.0, &mut created, exited, kernel, user) }.ok()?;
-    Some((
-        session,
-        u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime),
-    ))
+    Some((session, process.created().ok()?))
 }
 
 /// Whether the path is a plain path on a drive of this computer, like
@@ -305,6 +298,14 @@ impl Drop for Suspended<'_> {
 }
 
 impl Process {
+    pub fn created(&self) -> Result<u64> {
+        let mut created = FILETIME::default();
+        let mut unused = [FILETIME::default(); 3];
+        let [exited, kernel, user] = &mut unused;
+        unsafe { GetProcessTimes(self.handle.0, &mut created, exited, kernel, user) }?;
+        Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
     fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
         let handle = OwnedHandle(unsafe { OpenProcess(access, false, pid) }?);
         Ok(Self { pid, handle })

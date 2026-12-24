@@ -33,8 +33,6 @@ display, and reverses this when the exe exits.
 
 ## Open faults (from the audit, none blocking)
 
-- After a failed switch from one gamma to another, color spaces still on the
-  first gamma are not found again.
 - Two instances of one browser share the HDR switch.
 - A failed HDR query is not retried.
 - The tray menu is rebuilt while it is open.

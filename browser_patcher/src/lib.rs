@@ -124,29 +124,25 @@ pub fn apply(pid: u32, dll: &str, plans: &mut Plans, gamma: Option<f32>) -> Resu
     let plan = plans.get(&module.path)?;
     let process = Process::open_for_patching(pid)?;
 
-    let pending = patch::prepare(&process, module.base, &plan, gamma)?;
-    if pending.is_empty() {
-        // The code is as wanted, but an earlier try, or an earlier run of the
-        // app, may have ended before the existing color spaces were switched.
-        // What the code says about them is all that is left to go by: a curve
-        // that was replaced by another one before that is not found again.
-        return match process.update_color_spaces(&pending.stale, &pending.target)? {
-            0 => Ok(Outcome::Unchanged),
-            color_spaces => Ok(Outcome::Changed { color_spaces }),
-        };
-    }
-
-    let changes = {
-        // Suspended only for the code changes, which takes a few milliseconds.
-        let _suspended = process.suspend()?;
-        let changes = patch::prepare(&process, module.base, &plan, gamma)?;
+    let key = (pid, process.created()?);
+    let mut changes = patch::prepare(&process, module.base, &plan, gamma)?;
+    let suspended = if changes.is_empty() {
+        None
+    } else {
+        let guard = process.suspend()?;
+        changes = patch::prepare(&process, module.base, &plan, gamma)?;
         patch::commit(&process, &changes)?;
-        process.flush_code()?;
-        changes
+        Some(guard)
     };
 
-    let color_spaces = process.update_color_spaces(&changes.stale, &changes.target)?;
-    Ok(Outcome::Changed { color_spaces })
+    plans.finish(key, &changes, |stale| {
+        if let Some(guard) = suspended {
+            process.flush_code()?;
+            // Resume before scanning for existing color spaces.
+            drop(guard);
+        }
+        process.update_color_spaces(stale, &changes.target)
+    })
 }
 
 /// Makes the main process of a browser send plain SDR pages out on its HDR
@@ -307,11 +303,37 @@ pub fn inspect() -> Result<Vec<Inspection>> {
 
 type Stamp = (u64, Option<SystemTime>);
 
-/// Analysis results for the DLL files seen so far.
+/// Analysis results and unfinished curve changes. Reuse this across retries.
 #[derive(Default)]
-pub struct Plans(HashMap<PathBuf, (Stamp, std::result::Result<Arc<Plan>, String>)>);
+pub struct Plans {
+    files: HashMap<PathBuf, (Stamp, std::result::Result<Arc<Plan>, String>)>,
+    stale: HashMap<(u32, u64), Vec<analysis::Transfer>>,
+}
 
 impl Plans {
+    // Once the code changes, the old gamma can no longer be read from it.
+    fn finish(
+        &mut self,
+        key: (u32, u64),
+        changes: &patch::Changes,
+        update: impl FnOnce(&[analysis::Transfer]) -> Result<usize>,
+    ) -> Result<Outcome> {
+        let stale = self.stale.entry(key).or_default();
+        stale.retain(|old| *old != changes.target);
+        for old in &changes.stale {
+            if !stale.contains(old) {
+                stale.push(*old);
+            }
+        }
+        let color_spaces = update(stale)?;
+        self.stale.remove(&key);
+        if changes.is_empty() && color_spaces == 0 {
+            Ok(Outcome::Unchanged)
+        } else {
+            Ok(Outcome::Changed { color_spaces })
+        }
+    }
+
     fn get(&mut self, path: &Path) -> Result<Arc<Plan>> {
         // The path is that of a process that has the name of a browser, which
         // any program can have, and the app may have more rights than it.
@@ -324,7 +346,7 @@ impl Plans {
         }
         let stamp = (metadata.len(), metadata.modified().ok());
 
-        if let Some((known, result)) = self.0.get(path)
+        if let Some((known, result)) = self.files.get(path)
             && *known == stamp
         {
             return result.clone().map_err(Error::Unsupported);
@@ -356,7 +378,7 @@ impl Plans {
             Err(Error::Unsupported(reason)) => Err(reason),
             Err(error) => return Err(error),
         };
-        self.0.insert(path.into(), (stamp, result.clone()));
+        self.files.insert(path.into(), (stamp, result.clone()));
         result.map_err(Error::Unsupported)
     }
 }
@@ -462,6 +484,9 @@ impl Watcher {
     /// What is known about a process that ended must not pass to the next
     /// one that gets its ID.
     fn track(&mut self, running: HashMap<u32, (usize, u64)>) {
+        self.plans.stale.retain(|(pid, created), _| {
+            running.get(pid).is_some_and(|(_, start)| start == created)
+        });
         self.processes
             .retain(|pid, tracked| running.get(pid) == Some(&(tracked.browser, tracked.created)));
         for (pid, (browser, created)) in running {
@@ -863,7 +888,7 @@ mod tests {
             plans.get(Path::new(&folder)),
             Err(Error::Unsupported(_))
         ));
-        assert!(plans.0.is_empty());
+        assert!(plans.files.is_empty());
     }
 
     fn watcher(processes: &[Tracked]) -> Watcher {

@@ -303,6 +303,26 @@ mod tests {
     }
 
     #[test]
+    fn retries_a_switch_after_the_code_already_changed() {
+        let (memory, plan) = setup();
+        let mut plans = crate::Plans::default();
+        let key = (42, 1);
+        apply(&memory, &plan, Some(2.2)).unwrap();
+        let switch = apply(&memory, &plan, Some(2.4)).unwrap();
+        assert!(plans.finish(key, &switch, |_| Err(Error::Busy)).is_err());
+
+        let retry = prepare(&memory, BASE, &plan, Some(2.4)).unwrap();
+        assert!(retry.is_empty());
+        assert_eq!(retry.stale, [SRGB_TRANSFER]);
+        let result = plans.finish(key, &retry, |stale| {
+            assert_eq!(stale, [pure_gamma(2.2), SRGB_TRANSFER]);
+            Ok(1)
+        });
+        assert_eq!(result.unwrap(), crate::Outcome::Changed { color_spaces: 1 });
+        assert!(plans.stale.is_empty());
+    }
+
+    #[test]
     fn applies_switches_and_restores() {
         let (memory, plan) = setup();
         let pristine = memory.bytes.borrow().clone();
