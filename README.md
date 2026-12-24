@@ -106,6 +106,8 @@ Some apps and most games use the Multi-Plane Overlay (MPO) GPU feature to render
 
 Do note that some apps and games will force Independent Flip if it's fullscreen anyway (when nothing obscures the app's window, to be more precise). Disabling MPO might also reduce performance of games.
 
+Windows Terminal can switch to the original look for a moment after it opens. Setting its background opacity to 99% (Settings → Defaults → Appearance) stops that with MPO left on.
+
 ## Web Browsers
 
 When a page shows HDR or wide gamut content, Edge, Chrome, Brave and Vivaldi convert everything else to HDR by themselves, with the same incorrect curve. DWM never sees the original, so patching DWM does not help and the picture switches between the fixed and the original look.
