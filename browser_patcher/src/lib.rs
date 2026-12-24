@@ -29,7 +29,7 @@ mod patch;
 mod process;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -228,7 +228,7 @@ pub fn inspect() -> Result<Vec<Inspection>> {
     let mut found = Vec::new();
     let own_session = process::own_session()?;
 
-    for (pid, exe) in process::list_processes()? {
+    for (pid, _, exe) in process::list_processes()? {
         let Some((_, dll, browser)) = BROWSERS
             .iter()
             .find(|(name, ..)| exe.eq_ignore_ascii_case(name))
@@ -410,6 +410,7 @@ struct Tracked {
     browser: usize,
     /// When the process started, see [`process::identity`].
     created: u64,
+    parent: u32,
     /// Not known before the command line could be read.
     role: Option<Role>,
     state: State,
@@ -431,12 +432,12 @@ impl Watcher {
         let own_session = process::own_session()?;
         let running = process::list_processes()?
             .into_iter()
-            .filter_map(|(pid, exe)| {
+            .filter_map(|(pid, parent, exe)| {
                 let browser = BROWSERS
                     .iter()
                     .position(|(name, ..)| exe.eq_ignore_ascii_case(name))?;
                 let (session, created) = process::identity(pid)?;
-                (session == own_session).then_some((pid, (browser, created)))
+                (session == own_session).then_some((pid, (browser, created, parent)))
             })
             .collect();
         self.track(running);
@@ -455,7 +456,7 @@ impl Watcher {
                 let tracked = self.processes[&pid];
                 let wanted = match role {
                     Role::Gpu => gamma,
-                    Role::Main => match self.output_wanted(tracked.browser, gamma) {
+                    Role::Main => match self.output_wanted(pid, gamma) {
                         // A browser starts a short-lived process of this kind
                         // for every link that another app opens.
                         Some(Some(_)) if new.contains(&pid) => continue,
@@ -479,20 +480,24 @@ impl Watcher {
         Ok(())
     }
 
-    /// Takes over the processes that run now, as (browser, start time) by ID.
+    /// Takes over the processes that run now, as (browser, start time, parent) by ID.
     ///
     /// What is known about a process that ended must not pass to the next
     /// one that gets its ID.
-    fn track(&mut self, running: HashMap<u32, (usize, u64)>) {
+    fn track(&mut self, running: HashMap<u32, (usize, u64, u32)>) {
         self.plans.stale.retain(|(pid, created), _| {
-            running.get(pid).is_some_and(|(_, start)| start == created)
+            running
+                .get(pid)
+                .is_some_and(|(_, start, _)| start == created)
         });
-        self.processes
-            .retain(|pid, tracked| running.get(pid) == Some(&(tracked.browser, tracked.created)));
-        for (pid, (browser, created)) in running {
+        self.processes.retain(|pid, tracked| {
+            running.get(pid) == Some(&(tracked.browser, tracked.created, tracked.parent))
+        });
+        for (pid, (browser, created, parent)) in running {
             self.processes.entry(pid).or_insert(Tracked {
                 browser,
                 created,
+                parent,
                 role: None,
                 state: State::Pending(0),
             });
@@ -564,21 +569,29 @@ impl Watcher {
         found
     }
 
-    /// Whether the main processes of a browser should send SDR pages out as
+    fn gpus(&self, pid: u32) -> impl Iterator<Item = &Tracked> {
+        let main = &self.processes[&pid];
+        self.processes.values().filter(move |gpu| {
+            gpu.role == Some(Role::Gpu)
+                && gpu.browser == main.browser
+                && gpu.parent == pid
+                // The parent ID may have been reused.
+                && gpu.created >= main.created
+        })
+    }
+
+    /// Whether this main process should send SDR pages out as
     /// HDR (any curve) or as SDR. `None` if that cannot be said yet.
     ///
     /// On the HDR path the picture is only right with the curve of the GPU
     /// process. Without it, the path through a patched DWM is the better one.
-    fn output_wanted(&self, browser: usize, gamma: Option<f32>) -> Option<Option<f32>> {
+    fn output_wanted(&self, pid: u32, gamma: Option<f32>) -> Option<Option<f32>> {
         let Some(gamma) = gamma else {
             return Some(None);
         };
 
         let mut ready = false;
-        for tracked in self.processes.values() {
-            if tracked.browser != browser || tracked.role != Some(Role::Gpu) {
-                continue;
-            }
+        for tracked in self.gpus(pid) {
             match tracked.state {
                 State::Failed(_) => return Some(None),
                 State::Done(Some(current)) if current == gamma => ready = true,
@@ -645,23 +658,32 @@ impl Watcher {
         let mut status = Status::default();
 
         for (browser, (.., name)) in BROWSERS.iter().enumerate() {
-            let has = |role: Role, wanted: fn(&State) -> bool| {
-                self.processes.values().any(|tracked| {
-                    tracked.browser == browser
-                        && tracked.role == Some(role)
-                        && wanted(&tracked.state)
+            let instances: BTreeSet<_> = self
+                .pids_with(Role::Main)
+                .filter(|pid| {
+                    self.processes[pid].browser == browser && self.gpus(*pid).next().is_some()
                 })
-            };
-            let done = |state: &State| matches!(state, State::Done(Some(_)));
-            let failed = |state: &State| matches!(state, State::Failed(Some(_)));
-
-            if has(Role::Gpu, failed) {
-                status.failed.push(*name);
-            } else if has(Role::Gpu, done) {
-                if has(Role::Main, done) || !has(Role::Main, failed) {
-                    status.active.push(*name);
+                .collect();
+            for &pid in &instances {
+                let label = if instances.len() > 1 {
+                    format!("{name} (PID {pid})")
                 } else {
-                    status.partial.push(*name);
+                    name.to_string()
+                };
+                if self
+                    .gpus(pid)
+                    .any(|gpu| matches!(gpu.state, State::Failed(Some(_))))
+                {
+                    status.failed.push(label);
+                } else if self
+                    .gpus(pid)
+                    .any(|gpu| matches!(gpu.state, State::Done(Some(_))))
+                {
+                    match self.processes[&pid].state {
+                        State::Done(Some(_)) => status.active.push(label),
+                        State::Failed(Some(_)) => status.partial.push(label),
+                        _ => (),
+                    }
                 }
             }
         }
@@ -673,12 +695,12 @@ impl Watcher {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Status {
     /// Corrected for all pages.
-    pub active: Vec<&'static str>,
+    pub active: Vec<String>,
     /// Corrected only while HDR or wide gamut content is visible. Plain SDR
     /// pages are left to DWM.
-    pub partial: Vec<&'static str>,
+    pub partial: Vec<String>,
     /// Not corrected.
-    pub failed: Vec<&'static str>,
+    pub failed: Vec<String>,
 }
 
 /// Sets the curve of all browsers that are running right now.
@@ -797,6 +819,7 @@ mod tests {
         Tracked {
             browser,
             created: 0,
+            parent: 2,
             role: Some(role),
             state,
         }
@@ -814,10 +837,10 @@ mod tests {
         // PID 1 is the same process, 2 another one of the same browser, 3
         // one of another browser, and 4 is new.
         watcher.track(HashMap::from([
-            (1, (0, 0)),
-            (2, (0, 7)),
-            (3, (0, 0)),
-            (4, (1, 0)),
+            (1, (0, 0, 2)),
+            (2, (0, 7, 2)),
+            (3, (0, 0, 2)),
+            (4, (1, 0, 2)),
         ]));
         let state = |pid: u32| {
             let tracked = watcher.processes[&pid];
@@ -903,7 +926,16 @@ mod tests {
         let gpu = |state| tracked(0, Role::Gpu, state);
         let on = Some(Some(2.2));
         let off = Some(None);
-        let wanted = |processes: &[Tracked], gamma| watcher(processes).output_wanted(0, gamma);
+        let wanted = |processes: &[Tracked], gamma| {
+            let mut watcher = watcher(processes);
+            watcher
+                .processes
+                .insert(0, tracked(0, Role::Main, State::Pending(0)));
+            for gpu in watcher.processes.values_mut() {
+                gpu.parent = 0;
+            }
+            watcher.output_wanted(0, gamma)
+        };
 
         assert_eq!(wanted(&[gpu(State::Done(Some(2.2)))], Some(2.2)), on);
         assert_eq!(wanted(&[gpu(State::Done(Some(2.2)))], None), off);
@@ -925,6 +957,36 @@ mod tests {
     }
 
     #[test]
+    fn each_browser_instance_follows_its_own_gpu() {
+        let gamma = Some(2.2);
+        let done = State::Done(gamma);
+        let failed = State::Failed(gamma);
+        let mut watcher = watcher(&[
+            tracked(0, Role::Gpu, done),
+            tracked(0, Role::Main, done),
+            Tracked {
+                parent: 4,
+                ..tracked(0, Role::Gpu, failed)
+            },
+            tracked(0, Role::Main, State::Done(None)),
+        ]);
+        assert_eq!(watcher.output_wanted(2, gamma), Some(gamma));
+        assert_eq!(watcher.output_wanted(4, gamma), Some(None));
+        assert_eq!(watcher.status().active, ["Edge (PID 2)"]);
+        assert_eq!(watcher.status().failed, ["Edge (PID 4)"]);
+
+        watcher.processes.get_mut(&3).unwrap().state = done;
+        watcher.processes.get_mut(&4).unwrap().state = failed;
+        assert_eq!(watcher.status().active, ["Edge (PID 2)"]);
+        assert_eq!(watcher.status().partial, ["Edge (PID 4)"]);
+
+        watcher.processes.get_mut(&4).unwrap().created = 1;
+        assert_eq!(watcher.output_wanted(4, gamma), None);
+        assert_eq!(watcher.output_wanted(4, None), Some(None));
+        assert!(watcher.status().partial.is_empty());
+    }
+
+    #[test]
     fn status_tells_how_far_a_browser_is_corrected() {
         let done = State::Done(Some(2.2));
         let failed = State::Failed(Some(2.2));
@@ -932,12 +994,12 @@ mod tests {
             let status = watcher(processes).status();
             (status.active, status.partial, status.failed)
         };
-        let (edge, none) = (vec!["Edge"], vec![]);
+        let (edge, none) = (vec!["Edge".to_string()], vec![]);
 
         assert_eq!(status(&[]), (none.clone(), none.clone(), none.clone()));
         assert_eq!(
             status(&[tracked(0, Role::Gpu, done)]),
-            (edge.clone(), none.clone(), none.clone())
+            (none.clone(), none.clone(), none.clone())
         );
         assert_eq!(
             status(&[tracked(0, Role::Gpu, done), tracked(0, Role::Main, done)]),
@@ -947,15 +1009,14 @@ mod tests {
             status(&[tracked(0, Role::Gpu, done), tracked(0, Role::Main, failed)]),
             (none.clone(), edge.clone(), none.clone())
         );
-        // One main process that could not be changed (it may be a helper)
-        // next to one that could.
+        // A helper cannot stand in for the GPU process's parent.
         assert_eq!(
             status(&[
                 tracked(0, Role::Gpu, done),
                 tracked(0, Role::Main, failed),
                 tracked(0, Role::Main, done)
             ]),
-            (edge.clone(), none.clone(), none.clone())
+            (none.clone(), edge.clone(), none.clone())
         );
         assert_eq!(
             status(&[tracked(0, Role::Gpu, failed), tracked(0, Role::Main, done)]),
@@ -978,7 +1039,7 @@ mod tests {
     impl Browser {
         fn process(&self, role: Role) -> Option<u32> {
             let processes = process::list_processes().unwrap();
-            processes.into_iter().find_map(|(pid, name)| {
+            processes.into_iter().find_map(|(pid, _, name)| {
                 let line = (name == self.exe).then(|| process::command_line(pid).ok())??;
                 (line.contains(&self.tag) && role_of(&line) == Some(role)).then_some(pid)
             })
@@ -1075,7 +1136,8 @@ mod tests {
             has_curve(gpu, dll, plans, Some(2.2)).then_some(())
         });
         let status = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!((status.active, status.failed), (vec![label], vec![]));
+        assert_eq!(status.active, [label]);
+        assert!(status.failed.is_empty());
         wait_for("HDR output", || {
             has_hdr_output(main, dll, plans, true).then_some(())
         });

@@ -88,8 +88,8 @@ fn wide_to_string(wide: &[u16]) -> String {
     String::from_utf16_lossy(&wide[..len])
 }
 
-/// IDs and executable names of all running processes.
-pub fn list_processes() -> Result<Vec<(u32, String)>> {
+/// IDs, parent IDs and executable names of all running processes.
+pub fn list_processes() -> Result<Vec<(u32, u32, String)>> {
     let snapshot = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?);
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -99,7 +99,11 @@ pub fn list_processes() -> Result<Vec<(u32, String)>> {
     let mut found = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
     while more.is_ok() {
-        found.push((entry.th32ProcessID, wide_to_string(&entry.szExeFile)));
+        found.push((
+            entry.th32ProcessID,
+            entry.th32ParentProcessID,
+            wide_to_string(&entry.szExeFile),
+        ));
         more = unsafe { Process32NextW(snapshot.0, &mut entry) };
     }
     Ok(found)

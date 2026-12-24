@@ -131,7 +131,7 @@ impl TrayState {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let active = status.active.iter().map(|name| name.to_string());
+        let active = status.active.into_iter();
         let partial = status.partial.iter().map(|name| format!("{name} partly"));
         let failed = status.failed.iter().map(|name| format!("{name} failed"));
 

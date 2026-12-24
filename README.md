@@ -116,6 +116,7 @@ In Tray Mode the app corrects this too, in two steps. It changes the curve in th
 
 The menu item lists the browsers that are being corrected. "partly" means that only one of the two steps worked: the curve is corrected, but regular SDR pages still go through DWM and can bypass it with Multi-Plane Overlay. "failed" means that a browser update changed something the app relies on, or that another tool (like Browser Gamma Fix) is already changing the same browser. The browser is left as it is then.
 
+- When two instances of the same browser run with separate data folders, the menu shows their main process IDs.
 - Tray Mode has to keep running, because browsers start new GPU processes. Compatibility Mode does not handle browsers.
 - `--nits` and `--brightness` do not apply to corrected browsers. They use the "SDR content brightness" setting of Windows.
 - If you use an SDR display next to an HDR one, browser windows on the SDR display can become slightly darker.
