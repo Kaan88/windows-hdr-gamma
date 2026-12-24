@@ -45,7 +45,6 @@ display, and reverses this when the exe exits.
 
 ## Not tested
 
-- On a real DWM: "Exit" in the menu now removes the DWM patch too.
 - Brave and Vivaldi.
 - Protected (DRM) video.
 - Screenshots, screen sharing and capture of HDR browser windows.
