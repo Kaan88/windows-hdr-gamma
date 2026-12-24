@@ -116,7 +116,7 @@ The menu item lists the browsers that are being corrected. "partly" means that o
 - `--nits` and `--brightness` do not apply to corrected browsers. They use the "SDR content brightness" setting of Windows.
 - If you use an SDR display next to an HDR one, browser windows on the SDR display can become slightly darker.
 - Reload a page if it still shows the old curve after switching.
-- SDR video can still differ from the page around it. A browser can hand a video to Windows as an overlay of its own, which neither step reaches.
+- SDR video matched the page around it in a test with H.264 video in Edge 159, in a window and in full screen. Protected (DRM) video and other browsers were not tested and could still differ, because a browser can hand a video to Windows as an overlay of its own.
 - Only the browsers of your own Windows session are changed, not those of other users who are logged in.
 
 To check if the installed version of a browser is supported, run `cargo run --release -p browser_patcher --example browser_curve -- check <path to msedge.dll or chrome.dll>`. With `status` instead of `check ...`, it shows which curve the running browsers use right now, without changing anything.
