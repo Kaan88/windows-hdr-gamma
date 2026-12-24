@@ -67,6 +67,10 @@ When it launches, it will wait a few seconds (specified by `-w` option) before i
 
 The app listens to Windows' WM_DISPLAYCHANGE messages to toggle the patch when HDR is enabled/disabled.
 
+The patch lives in the memory of DWM, so it is lost when DWM is restarted by something else (a crash, a graphics driver update). The app notices that and patches the new DWM. If DWM stops again right after being patched, it gives up after the second time, until you select a mode in the menu.
+
+If something fails, the app keeps running. A failed patch is tried again twice. While DWM is not in the selected mode, the icon shows "off" and its tooltip shows the reason.
+
 |||
 |---------------------|---------------------|
 |![](.assets/on.png)|![](.assets/off.png)|
@@ -110,6 +114,7 @@ The menu item lists the browsers that are being corrected. "failed" means that a
 - `--nits` and `--brightness` do not apply to what a browser converts by itself.
 - If you use an SDR display next to an HDR one, browser windows on the SDR display can become slightly darker.
 - Reload a page if it still shows the old curve after switching.
+- A browser window that is drawn through Multi-Plane Overlay bypasses DWM and shows the original look, also with this correction. See [Multi-Plane Overlay](#multi-plane-overlay).
 
 To check if the installed version of a browser is supported, run `cargo run --release -p browser_patcher --example browser_curve -- check <path to msedge.dll or chrome.dll>`. With `status` instead of `check ...`, it shows which curve the running browsers use right now, without changing anything.
 

@@ -11,7 +11,7 @@ use anyhow::{Ok, Result, anyhow};
 use clap::Parser as _;
 use shader_patcher::{
     ShaderPatcher,
-    winapi::{kill_process_by_name, obtain_debug_privileges},
+    winapi::{ExitWaiter, kill_process_by_name, obtain_debug_privileges},
 };
 use tracing::{debug, error, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
@@ -88,13 +88,17 @@ fn execute(args: Args) -> Result<()> {
             args.gamma, brightness
         );
 
-        patch_dwm(&SimplePatcher::new(
-            &build_aho_corasick()?,
-            args.gamma,
-            brightness,
-            args.ignore_whitelist,
-            args.no_alpha_fix,
-        ))
+        patch_dwm(
+            &SimplePatcher::new(
+                &build_aho_corasick()?,
+                args.gamma,
+                brightness,
+                args.ignore_whitelist,
+                args.no_alpha_fix,
+            ),
+            None,
+        )?;
+        Ok(())
     } else {
         hide_cmd();
         run_in_tray(args)
@@ -116,20 +120,41 @@ fn dump_shaders(path: &Path, only_big: bool) -> Result<()> {
 }
 
 fn kill_dwm() -> Result<()> {
+    // Also needed to tell the DWM of this session from those of other users.
+    obtain_debug_privileges()?;
     let pid = kill_process_by_name(DWM_EXE)?;
     info!("Killed `{}` process with PID {}", DWM_EXE, pid);
     Ok(())
 }
 
-fn patch_dwm(patcher: &SimplePatcher) -> Result<()> {
+/// Patches DWM and returns the means to notice when that DWM ends.
+///
+/// DWM is restarted for that, unless `successor_of` is the PID of a DWM that
+/// has just ended by itself.
+fn patch_dwm(patcher: &SimplePatcher, successor_of: Option<u32>) -> Result<ExitWaiter> {
     info!("Obtaining/renewing debugging privileges...");
     obtain_debug_privileges()?;
 
-    match ShaderPatcher::open_restarted(DWM_EXE, DWM_DLL)?.execute_patching(patcher)? {
+    let mut dwm = match successor_of {
+        Some(old_pid) => {
+            let dwm = ShaderPatcher::open_successor(DWM_EXE, DWM_DLL, old_pid)?;
+            if dwm.is_fresh() {
+                dwm
+            } else {
+                // Only a DWM that is caught while it starts is known to take the patch.
+                info!("The new DWM is running already, restarting it...");
+                drop(dwm);
+                ShaderPatcher::open_restarted(DWM_EXE, DWM_DLL)?
+            }
+        }
+        None => ShaderPatcher::open_restarted(DWM_EXE, DWM_DLL)?,
+    };
+
+    match dwm.execute_patching(patcher)? {
         0 => Err(anyhow!("No shaders were patched!")),
         n => {
             info!("DWM patched, {} shaders affected", n);
-            Ok(())
+            Ok(dwm.exit_waiter()?)
         }
     }
 }

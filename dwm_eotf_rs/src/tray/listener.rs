@@ -33,8 +33,9 @@ unsafe extern "system" fn winproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 pub fn run_watcher_window(tx: Sender<Event>) {
     TX.set(tx).unwrap();
 
-    let wnd_class_name: Vec<u16> = "dwm_eotf_listener".encode_utf16().collect();
-    let wnd_name: Vec<u16> = "dwm_eotf_listener_window".encode_utf16().collect();
+    // PCWSTR needs the terminating zero.
+    let wnd_class_name: Vec<u16> = "dwm_eotf_listener\0".encode_utf16().collect();
+    let wnd_name: Vec<u16> = "dwm_eotf_listener_window\0".encode_utf16().collect();
 
     let wnd_class = WNDCLASSW {
         style: WNDCLASS_STYLES(0),

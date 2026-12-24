@@ -16,8 +16,8 @@ use tracing::{debug, info, warn};
 use crate::dxcontainer::{dump_shaders, patch_recursive};
 use crate::error::{Error, Result};
 use crate::winapi::{
-    kill_process_by_name, pid_by_name, resume_process, set_memprotect, suspend_process,
-    wait_module_by_name_and_pid, wait_pid_by_name,
+    ExitWaiter, kill_process_by_name, pid_by_name, resume_process, set_memprotect, suspend_process,
+    wait_module_counted, wait_new_pid_by_name, wait_pid_by_name,
 };
 
 pub trait BinaryPatcher {
@@ -26,6 +26,8 @@ pub trait BinaryPatcher {
 
 pub struct ShaderPatcher {
     hprocess: CloseHandleGuard<HPROCESS>,
+    pid: u32,
+    fresh: bool,
 
     module_addr: *mut c_void,
     module_size: u32,
@@ -54,28 +56,46 @@ impl ShaderPatcher {
 
     pub fn open_restarted(exe: &str, module: &str) -> Result<Self> {
         let killed_pid = kill_process_by_name(exe)?;
-        let mut new_pid = killed_pid;
-
         info!("Killed `{}` process with PID {}", exe, killed_pid);
+        Self::open_successor(exe, module, killed_pid)
+    }
 
-        while killed_pid == new_pid {
-            new_pid = wait_pid_by_name(exe)?;
-        }
-
+    /// Opens the process that replaces `old_pid`, which has ended or is about
+    /// to. Nothing is killed.
+    pub fn open_successor(exe: &str, module: &str, old_pid: u32) -> Result<Self> {
+        let new_pid = wait_new_pid_by_name(exe, old_pid)?;
         info!("Found `{}` process with PID {}", exe, new_pid);
         Self::load(new_pid, module)
     }
 
     pub fn load(pid: u32, module_name: &str) -> Result<Self> {
-        let (module_addr, module_size) = wait_module_by_name_and_pid(module_name, pid)?;
+        let ((module_addr, module_size), looks) = wait_module_counted(module_name, pid)?;
+        debug!("`{}` was found at look {}", module_name, looks);
 
         Ok(Self {
             hprocess: HPROCESS::OpenProcess(PROCESS::ALL_ACCESS, false, pid)?,
+            pid,
+            fresh: looks > 1,
             module_addr,
             module_size,
             page_infos: vec![],
             memory: vec![],
         })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether the process was caught while it loaded the module. If not, it
+    /// may have used the shaders already, and a patch may come too late.
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
+    }
+
+    /// For noticing the end of this process, also after `self` is gone.
+    pub fn exit_waiter(&self) -> Result<ExitWaiter> {
+        ExitWaiter::open(self.pid)
     }
 
     pub fn kill(&self) -> Result<()> {
