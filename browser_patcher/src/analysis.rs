@@ -11,7 +11,10 @@
 
 use memchr::memmem;
 
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    output::{self, OutputPlan},
+};
 
 pub const TRANSFER_LEN: usize = 28;
 pub const GAMUT_LEN: usize = 36;
@@ -97,15 +100,17 @@ pub struct Plan {
     pub sites: Vec<Site>,
     /// Loads that belong to other color spaces and are left alone.
     pub unpaired: usize,
+    /// The detour for the browser process, or why this build cannot have it.
+    pub output: std::result::Result<OutputPlan, String>,
 }
 
 #[derive(Debug)]
-struct Section<'a> {
-    name: &'a [u8],
-    rva: u32,
-    virtual_size: u32,
-    flags: u32,
-    raw: &'a [u8],
+pub(crate) struct Section<'a> {
+    pub name: &'a [u8],
+    pub rva: u32,
+    pub virtual_size: u32,
+    pub flags: u32,
+    pub raw: &'a [u8],
 }
 
 impl Section<'_> {
@@ -134,7 +139,14 @@ fn u16_at(data: &[u8], offset: usize) -> Result<u16> {
     ))
 }
 
-fn parse_sections(image: &[u8]) -> Result<Vec<Section<'_>>> {
+pub(crate) fn text_section<'a, 'b>(sections: &'b [Section<'a>]) -> Result<&'b Section<'a>> {
+    sections
+        .iter()
+        .find(|section| section.name == b".text")
+        .ok_or_else(|| Error::unsupported("no .text section"))
+}
+
+pub(crate) fn parse_sections(image: &[u8]) -> Result<Vec<Section<'_>>> {
     let pe = u32_at(image, 0x3C)? as usize;
     if bytes_at(image, pe, 4)? != b"PE\0\0" {
         return Err(Error::unsupported("not a PE file"));
@@ -313,10 +325,7 @@ fn find_slack(sections: &[Section<'_>], alignment_of: u32) -> Option<u32> {
 /// Finds all loads to redirect in the DLL file `image`.
 pub fn analyze(image: &[u8]) -> Result<Plan> {
     let sections = parse_sections(image)?;
-    let text = sections
-        .iter()
-        .find(|section| section.name == b".text")
-        .ok_or_else(|| Error::unsupported("no .text section"))?;
+    let text = text_section(&sections)?;
 
     let mut blocks = Vec::new();
     for section in sections.iter().filter(|s| s.is_constant_data()) {
@@ -372,12 +381,18 @@ pub fn analyze(image: &[u8]) -> Result<Plan> {
     let slack_rva = find_slack(&sections, srgb_rva)
         .ok_or_else(|| Error::unsupported("no unused space for the gamma curve"))?;
 
+    let output = match output::analyze(&sections) {
+        Err(Error::Unsupported(reason)) => Err(reason),
+        other => Ok(other?),
+    };
+
     Ok(Plan {
         gamut_rva,
         srgb_rva,
         slack_rva,
         sites,
         unpaired,
+        output,
     })
 }
 
@@ -429,11 +444,29 @@ pub(crate) mod tests {
             image
         }
 
-        fn raw(&mut self, offset: usize, data: &[u8]) {
+        /// Appends a section with this content.
+        pub fn add_section(&mut self, name: &[u8; 8], rva: u32, data: &[u8], flags: u32) {
+            let count = self.0[0x86] as usize;
+            self.0[0x86] += 1;
+            let (entry, offset) = (0x98 + count * 40, self.0.len());
+            self.0.extend_from_slice(data);
+            self.raw(entry, name);
+            for (field, value) in [
+                (8, data.len()),
+                (12, rva as usize),
+                (16, data.len()),
+                (20, offset),
+                (36, flags as usize),
+            ] {
+                self.raw(entry + field, &(value as u32).to_le_bytes());
+            }
+        }
+
+        pub fn raw(&mut self, offset: usize, data: &[u8]) {
             self.0[offset..offset + data.len()].copy_from_slice(data);
         }
 
-        fn put(&mut self, rva: u32, data: &[u8]) {
+        pub fn put(&mut self, rva: u32, data: &[u8]) {
             let offset = if rva >= RDATA_RVA {
                 RAW_RDATA + (rva - RDATA_RVA) as usize
             } else {

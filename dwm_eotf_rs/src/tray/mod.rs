@@ -113,9 +113,10 @@ impl TrayState {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let active = status.active.iter().map(|name| name.to_string());
+        let partial = status.partial.iter().map(|name| format!("{name} partly"));
         let failed = status.failed.iter().map(|name| format!("{name} failed"));
 
-        match active.chain(failed).collect::<Vec<_>>() {
+        match active.chain(partial).chain(failed).collect::<Vec<_>>() {
             names if names.is_empty() => "Web Browsers".into(),
             names => format!("Web Browsers ({})", names.join(", ")),
         }

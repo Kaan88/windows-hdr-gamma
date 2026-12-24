@@ -4,14 +4,17 @@ use std::{ffi::c_void, mem::size_of, path::PathBuf};
 
 use memchr::memmem;
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
     System::{
         Diagnostics::{
-            Debug::{FlushInstructionCache, ReadProcessMemory, WriteProcessMemory},
+            Debug::{
+                CONTEXT, CONTEXT_CONTROL_AMD64, FlushInstructionCache, GetThreadContext,
+                ReadProcessMemory, WriteProcessMemory,
+            },
             ToolHelp::{
                 CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
                 PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPMODULE,
-                TH32CS_SNAPPROCESS,
+                TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
             },
         },
         Memory::{
@@ -20,10 +23,14 @@ use windows::Win32::{
             VirtualProtectEx, VirtualQueryEx,
         },
         Threading::{
-            OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
+            OpenProcess, OpenThread, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_OPERATION,
-            PROCESS_VM_READ, PROCESS_VM_WRITE,
+            PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
         },
+    },
+    UI::WindowsAndMessaging::{
+        FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, SMTO_ABORTIFHUNG,
+        SendMessageTimeoutW, WM_DISPLAYCHANGE,
     },
 };
 
@@ -148,7 +155,57 @@ pub fn command_line(pid: u32) -> Result<String> {
 }
 
 pub struct Process {
+    pid: u32,
     handle: OwnedHandle,
+}
+
+/// `CONTEXT` has to be aligned to 16 bytes.
+#[repr(C, align(16))]
+struct AlignedContext(CONTEXT);
+
+/// Makes the browser process read the display settings again, as after a
+/// change of resolution. Returns the number of windows that took the message.
+///
+/// The window Chromium listens with takes no part in broadcasts, so every
+/// window of the process gets the message, also those without a desktop.
+pub fn refresh_displays(pid: u32) -> usize {
+    let mut delivered = 0;
+
+    for parent in [None, Some(HWND_MESSAGE)] {
+        let mut window = None;
+        // The limit is for a window list that changes while it is read.
+        for _ in 0..100_000 {
+            let Ok(next) = (unsafe { FindWindowExW(parent, window, None, None) }) else {
+                break;
+            };
+            if next.is_invalid() {
+                break;
+            }
+            window = Some(next);
+
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(next, Some(&mut owner)) };
+            if owner == pid && send_display_change(next) {
+                delivered += 1;
+            }
+        }
+    }
+    delivered
+}
+
+fn send_display_change(window: HWND) -> bool {
+    let sent = unsafe {
+        SendMessageTimeoutW(
+            window,
+            WM_DISPLAYCHANGE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            2000,
+            None,
+        )
+    };
+    sent.0 != 0
 }
 
 /// Resumes the process when dropped, so that no error can leave it frozen.
@@ -166,7 +223,41 @@ impl Drop for Suspended<'_> {
 impl Process {
     fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
         let handle = OwnedHandle(unsafe { OpenProcess(access, false, pid) }?);
-        Ok(Self { handle })
+        Ok(Self { pid, handle })
+    }
+
+    /// Whether a thread is executing code in one of these address ranges.
+    /// Only reliable while the process is suspended.
+    pub fn is_executing(&self, ranges: &[(u64, u64)]) -> Result<bool> {
+        let snapshot = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }?);
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+
+        let mut more = unsafe { Thread32First(snapshot.0, &mut entry) };
+        while more.is_ok() {
+            if entry.th32OwnerProcessID == self.pid {
+                let access = THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+                let thread = OwnedHandle(unsafe { OpenThread(access, false, entry.th32ThreadID) }?);
+
+                let mut context = AlignedContext(CONTEXT {
+                    ContextFlags: CONTEXT_CONTROL_AMD64,
+                    ..Default::default()
+                });
+                unsafe { GetThreadContext(thread.0, &mut context.0) }?;
+
+                let rip = context.0.Rip;
+                if ranges
+                    .iter()
+                    .any(|(start, end)| (*start..*end).contains(&rip))
+                {
+                    return Ok(true);
+                }
+            }
+            more = unsafe { Thread32Next(snapshot.0, &mut entry) };
+        }
+        Ok(false)
     }
 
     pub fn open_for_patching(pid: u32) -> Result<Self> {

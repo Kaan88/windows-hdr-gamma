@@ -6,6 +6,7 @@ use crate::{
         GAMUT_LEN, Plan, SRGB_GAMUT, SRGB_TRANSFER, TRANSFER_LEN, Transfer, parse_pure_gamma,
         pure_gamma,
     },
+    output::{OutputPlan, PROLOGUE},
 };
 
 /// Memory of the target process.
@@ -116,6 +117,87 @@ pub fn prepare(
     })
 }
 
+/// Compares the browser module at `base` with the plan and lists what has to
+/// change to switch the output detour on or off. Nothing is written.
+///
+/// The stub is written before the jump to it, and removed after the jump.
+pub fn prepare_output(
+    memory: &impl Memory,
+    base: u64,
+    plan: &OutputPlan,
+    enable: bool,
+) -> Result<Changes> {
+    let at = |rva: u32| base + u64::from(rva);
+
+    for (rva, bytes) in &plan.checks {
+        if memory.read_vec(at(*rva), bytes.len())? != *bytes {
+            return Err(Error::Mismatch("output helper".into()));
+        }
+    }
+
+    let entry = memory.read_vec(at(plan.helper_rva), PROLOGUE.len())?;
+    let hooked = match &entry[..] {
+        current if current == PROLOGUE => false,
+        current if current == plan.hook => true,
+        _ => {
+            return Err(Error::Mismatch(
+                "entry of the output helper (is another gamma tool running?)".into(),
+            ));
+        }
+    };
+
+    let mut stub = Vec::new();
+    for (rva, bytes) in &plan.stub {
+        let current = memory.read_vec(at(*rva), bytes.len())?;
+        let padding = vec![0xCC; bytes.len()];
+        // A stub that is in use has to be complete.
+        if current != *bytes && (hooked || current != padding) {
+            return Err(Error::Mismatch("space for the output detour".into()));
+        }
+        let wanted = if enable { bytes.clone() } else { padding };
+        if current != wanted {
+            stub.push(Write {
+                address: at(*rva),
+                old: current,
+                new: wanted,
+            });
+        }
+    }
+
+    let jump = (hooked != enable).then(|| Write {
+        address: at(plan.helper_rva),
+        old: entry,
+        new: if enable {
+            plan.hook.to_vec()
+        } else {
+            PROLOGUE.to_vec()
+        },
+    });
+
+    let writes = if enable {
+        stub.into_iter().chain(jump).collect()
+    } else {
+        jump.into_iter().chain(stub).collect()
+    };
+    Ok(Changes {
+        writes,
+        stale: Vec::new(),
+        target: SRGB_TRANSFER,
+    })
+}
+
+/// Whether SDR pages of the browser module at `base` use its HDR output.
+/// Nothing is written.
+pub fn current_output(memory: &impl Memory, base: u64, plan: &OutputPlan) -> Result<bool> {
+    if prepare_output(memory, base, plan, false)?.is_empty() {
+        Ok(false)
+    } else if prepare_output(memory, base, plan, true)?.is_empty() {
+        Ok(true)
+    } else {
+        Err(Error::Mismatch("partly changed output detour".into()))
+    }
+}
+
 /// The curve the module at `base` uses now; `None` is the original one.
 /// Nothing is written.
 pub fn current(memory: &impl Memory, base: u64, plan: &Plan) -> Result<Option<f32>> {
@@ -159,7 +241,10 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
-    use crate::analysis::{Site, analyze, tests::Image};
+    use crate::{
+        analysis::{Site, analyze, tests::Image},
+        output::tests::{HELPER_RVA, image},
+    };
 
     const BASE: u64 = 0x7FF0_0000_0000;
 
@@ -253,6 +338,89 @@ mod tests {
         assert_eq!(memory.bytes.borrow()[code.clone()], pristine[code]);
         assert!(prepare(&memory, BASE, &plan, None).unwrap().is_empty());
         assert_eq!(current(&memory, BASE, &plan).unwrap(), None);
+    }
+
+    fn output_setup(gaps: &[u32]) -> (Fake, OutputPlan) {
+        let image = image(gaps);
+        let plan = analyze(&image.0).unwrap().output.unwrap();
+        (Fake::load(&image.0), plan)
+    }
+
+    #[test]
+    fn output_detour_goes_in_and_out() {
+        for gaps in [&[64][..], &[18; 6][..]] {
+            let (memory, plan) = output_setup(gaps);
+            let pristine = memory.bytes.borrow().clone();
+            assert!(!current_output(&memory, BASE, &plan).unwrap());
+
+            let changes = prepare_output(&memory, BASE, &plan, true).unwrap();
+            assert_eq!(changes.writes.len(), plan.stub.len() + 1);
+            assert_eq!(
+                changes.writes.last().unwrap().address,
+                BASE + u64::from(HELPER_RVA),
+                "the jump is written last"
+            );
+            commit(&memory, &changes).unwrap();
+            assert!(current_output(&memory, BASE, &plan).unwrap());
+            assert!(
+                prepare_output(&memory, BASE, &plan, true)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                memory.read_vec(BASE + u64::from(HELPER_RVA), 5).unwrap(),
+                plan.hook
+            );
+
+            let changes = prepare_output(&memory, BASE, &plan, false).unwrap();
+            assert_eq!(
+                changes.writes[0].address,
+                BASE + u64::from(HELPER_RVA),
+                "the jump is removed first"
+            );
+            commit(&memory, &changes).unwrap();
+            assert_eq!(*memory.bytes.borrow(), pristine);
+        }
+    }
+
+    #[test]
+    fn a_failed_write_leaves_no_half_detour() {
+        let (memory, plan) = output_setup(&[18; 6]);
+        let pristine = memory.bytes.borrow().clone();
+        for failing in 0..=plan.stub.len() {
+            memory.writes_left.set(failing);
+            let changes = prepare_output(&memory, BASE, &plan, true).unwrap();
+            assert!(commit(&memory, &changes).is_err());
+            assert_eq!(*memory.bytes.borrow(), pristine);
+            memory.writes_left.set(usize::MAX);
+        }
+    }
+
+    #[test]
+    fn output_detour_refuses_unknown_bytes() {
+        let (memory, plan) = output_setup(&[64]);
+        let change = |rva: u32, byte: u8| {
+            let old = memory.bytes.borrow()[rva as usize];
+            memory.bytes.borrow_mut()[rva as usize] = byte;
+            let refused = prepare_output(&memory, BASE, &plan, true).is_err();
+            memory.bytes.borrow_mut()[rva as usize] = old;
+            refused
+        };
+        assert!(change(HELPER_RVA, 0x90), "another entry");
+        assert!(change(HELPER_RVA + 40, 0x90), "another helper");
+        assert!(change(plan.stub[0].0 + 3, 0x90), "the gap is in use");
+
+        // A stub without its jump is left from an interrupted change.
+        let (rva, bytes) = &plan.stub[0];
+        memory.write(BASE + u64::from(*rva), bytes).unwrap();
+        assert!(!current_output(&memory, BASE, &plan).is_ok_and(|on| on));
+        let changes = prepare_output(&memory, BASE, &plan, false).unwrap();
+        assert_eq!(changes.writes.len(), 1);
+
+        // With the jump in place, a damaged stub is never accepted.
+        let changes = prepare_output(&memory, BASE, &plan, true).unwrap();
+        commit(&memory, &changes).unwrap();
+        assert!(change(plan.stub[0].0 + 3, 0xCC));
     }
 
     #[test]

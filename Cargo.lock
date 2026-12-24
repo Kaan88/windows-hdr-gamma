@@ -257,6 +257,7 @@ dependencies = [
  "memchr",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
  "windows",
 ]
 

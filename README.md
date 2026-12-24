@@ -106,15 +106,14 @@ Do note that some apps and games will force Independent Flip if it's fullscreen 
 
 When a page shows HDR or wide gamut content, Edge, Chrome, Brave and Vivaldi convert everything else to HDR by themselves, with the same incorrect curve. DWM never sees the original, so patching DWM does not help and the picture switches between the fixed and the original look.
 
-In Tray Mode the app corrects this too: it changes the curve in the memory of the browser's GPU process to the selected gamma. Files on disk, HDR content and other color spaces are not changed. Regular SDR pages are left to the patched DWM. The original curve is restored when you select sRGB, turn HDR off, exit the app or uncheck "Web Browsers" in the tray menu (or use `--no-browsers`).
+In Tray Mode the app corrects this too, in two steps. It changes the curve in the memory of the browser's GPU process to the selected gamma, and it makes the browser convert every page to HDR by itself, not only pages with HDR content. The browser then never hands SDR pictures to Windows, so the result is the same with and without Multi-Plane Overlay and does not switch when a window gets or loses an overlay. Files on disk, HDR content and other color spaces are not changed. The original behavior is restored when you select sRGB, turn HDR off, exit the app or uncheck "Web Browsers" in the tray menu (or use `--no-browsers`).
 
-The menu item lists the browsers that are being corrected. "failed" means that a browser update changed something the app relies on, or that another tool (like Browser Gamma Fix) is already changing the same browser. The browser is left as it is then.
+The menu item lists the browsers that are being corrected. "partly" means that only one of the two steps worked: the curve is corrected, but regular SDR pages still go through DWM and can bypass it with Multi-Plane Overlay. "failed" means that a browser update changed something the app relies on, or that another tool (like Browser Gamma Fix) is already changing the same browser. The browser is left as it is then.
 
 - Tray Mode has to keep running, because browsers start new GPU processes. Compatibility Mode does not handle browsers.
-- `--nits` and `--brightness` do not apply to what a browser converts by itself.
+- `--nits` and `--brightness` do not apply to corrected browsers. They use the "SDR content brightness" setting of Windows.
 - If you use an SDR display next to an HDR one, browser windows on the SDR display can become slightly darker.
 - Reload a page if it still shows the old curve after switching.
-- A browser window that is drawn through Multi-Plane Overlay bypasses DWM and shows the original look, also with this correction. See [Multi-Plane Overlay](#multi-plane-overlay).
 
 To check if the installed version of a browser is supported, run `cargo run --release -p browser_patcher --example browser_curve -- check <path to msedge.dll or chrome.dll>`. With `status` instead of `check ...`, it shows which curve the running browsers use right now, without changing anything.
 
@@ -135,4 +134,4 @@ These shaders are nested. There are 30 top-level shaders and hundreds inside. Us
 # Acknowledgements
 - Many thanks to [ledoge](https://github.com/ledoge) for original C implementation.
 - Thanks to 3Dmigoto project for the disassembler/decompiler.
-- Thanks to [Browser Gamma Fix](https://github.com/mrsaliericz/browser-gamma-fix) for the method to find the curve in browsers (see `browser_patcher/NOTICE`).
+- Thanks to [Browser Gamma Fix](https://github.com/mrsaliericz/browser-gamma-fix) for the method to find the curve and the output setting in browsers (see `browser_patcher/NOTICE`).
