@@ -251,6 +251,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_patcher"
+version = "0.1.0"
+dependencies = [
+ "memchr",
+ "thiserror",
+ "tracing",
+ "windows",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -384,6 +394,7 @@ version = "0.19.2"
 dependencies = [
  "aho-corasick",
  "anyhow",
+ "browser_patcher",
  "bytemuck",
  "clap",
  "shader_patcher",

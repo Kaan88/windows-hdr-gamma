@@ -2,9 +2,13 @@ mod listener;
 
 use aho_corasick::AhoCorasick;
 use anyhow::Result;
+use browser_patcher::{BrowserWatcher, Status};
 use std::{
     mem::MaybeUninit,
-    sync::mpsc::{self, Receiver},
+    sync::{
+        Arc, Mutex, PoisonError,
+        mpsc::{self, Receiver},
+    },
     time::Duration,
 };
 use tracing::{debug, info, warn};
@@ -31,6 +35,8 @@ enum Event {
     SetGamma(f32),
     ToggleStartup,
     ToggleMpo,
+    ToggleBrowsers,
+    BrowserStatus,
     Exit,
     DisplayChange,
 }
@@ -42,9 +48,25 @@ struct TrayState {
     reg: bool,
     sdr: bool,
     args: Args,
+    browsers: Arc<Mutex<Status>>,
 }
 
 impl TrayState {
+    fn browsers_label(&self) -> String {
+        let status = self
+            .browsers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let active = status.active.iter().map(|name| name.to_string());
+        let failed = status.failed.iter().map(|name| format!("{name} failed"));
+
+        match active.chain(failed).collect::<Vec<_>>() {
+            names if names.is_empty() => "Web Browsers".into(),
+            names => format!("Web Browsers ({})", names.join(", ")),
+        }
+    }
+
     pub fn build_menu(&self) -> MenuBuilder<Event> {
         let e = self.mode;
         let mut menu = MenuBuilder::new()
@@ -69,6 +91,11 @@ impl TrayState {
             .checkable("Gamma 2.4", e == Event::SetGamma(2.4), Event::SetGamma(2.4))
             .separator()
             .checkable("Multi-Plane Overlay", self.mpo, Event::ToggleMpo)
+            .checkable(
+                &self.browsers_label(),
+                !self.args.no_browsers,
+                Event::ToggleBrowsers,
+            )
             .separator()
             .checkable("Autostart", self.reg, Event::ToggleStartup)
             .separator()
@@ -83,9 +110,20 @@ pub struct TrayController {
     aho: AhoCorasick,
     icon_off: Icon,
     icon_on: Icon,
+    watcher: BrowserWatcher,
 }
 
 impl TrayController {
+    /// Browsers follow DWM. Without HDR their original curve is the right one.
+    fn update_browsers(&self) {
+        self.watcher.set_gamma(match self.state.mode {
+            Event::SetGamma(gamma) if !self.state.sdr && !self.state.args.no_browsers => {
+                Some(gamma)
+            }
+            _ => None,
+        });
+    }
+
     fn update_view(&mut self) -> Result<()> {
         let icon_variant = if self.state.sdr || self.state.mode == Event::SetSRGB {
             &self.icon_off
@@ -171,6 +209,17 @@ impl TrayController {
         Ok(())
     }
 
+    fn on_toggle_browsers(&mut self) -> Result<()> {
+        self.state.args.no_browsers = !self.state.args.no_browsers;
+
+        if self.state.reg {
+            debug!("Updating startup task...");
+            startup::register_startup(&self.state.args)?;
+        }
+
+        Ok(())
+    }
+
     fn on_display_change(&mut self) -> Result<()> {
         let sdr_old = self.state.sdr;
         self.state.sdr = !winapi::is_hdr_active()?;
@@ -198,11 +247,14 @@ impl TrayController {
                 Event::SetGamma(g) => self.on_set_gamma(g)?,
                 Event::ToggleStartup => self.on_toggle_startup()?,
                 Event::ToggleMpo => self.on_toggle_mpo()?,
+                Event::ToggleBrowsers => self.on_toggle_browsers()?,
+                Event::BrowserStatus => (),
                 Event::RightClick | Event::LeftClick => self.tray_icon.show_menu()?,
                 Event::DisplayChange => self.on_display_change()?,
                 Event::Exit => break,
             }
 
+            self.update_browsers();
             self.update_view()?;
             maybe_event = self.rx.recv().ok();
         }
@@ -216,6 +268,7 @@ pub fn run_in_tray(args: Args) -> Result<()> {
 
     let (tx, rx) = mpsc::channel::<Event>();
     let watcher_tx = tx.clone();
+    let browsers_tx = tx.clone();
 
     if !args.skip_patching {
         tx.send(Event::SetGamma(args.gamma))?;
@@ -224,12 +277,16 @@ pub fn run_in_tray(args: Args) -> Result<()> {
     // Order makes sure initial SetGamma gets processed before any DisplayChange
     std::thread::spawn(move || run_watcher_window(watcher_tx));
 
+    let browsers = Arc::new(Mutex::new(Status::default()));
+    let browsers_shared = browsers.clone();
+
     let tray_state = TrayState {
         mode: Event::SetSRGB,
         mpo: registry::is_mpo_enabled()?,
         reg: startup::is_registered()?,
         sdr: !winapi::is_hdr_active()?,
         args,
+        browsers,
     };
 
     let tray_icon = TrayIconBuilder::new()
@@ -250,6 +307,12 @@ pub fn run_in_tray(args: Args) -> Result<()> {
         aho: build_aho_corasick()?,
         icon_off: Icon::from_buffer(ICON_OFF, None, None)?,
         icon_on: Icon::from_buffer(ICON_ON, None, None)?,
+        watcher: BrowserWatcher::start(move |status| {
+            *browsers_shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = status;
+            browsers_tx.send(Event::BrowserStatus).ok();
+        }),
     };
 
     let thread_jh = std::thread::spawn(move || tray_controller.run());

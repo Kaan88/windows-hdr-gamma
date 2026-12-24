@@ -9,6 +9,7 @@ license = "MIT"
 
 [dependencies]
 shader_patcher = { path = "../shader_patcher" }
+browser_patcher = { path = "../browser_patcher" }
 tracing = { workspace = true }
 bytemuck = { workspace = true }
 windows = { workspace = true, features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Devices_Display", "Win32_Graphics_Gdi"] }

@@ -55,6 +55,7 @@ Options:
   -w, --wait-time <WAIT_TIME>    Delay (in seconds) before patching on start (tray mode only) [default: 5]
       --brightness <BRIGHTNESS>  Optional brightness multiplier (legacy dwm_eotf compatible factor)
       --no-alpha-fix             Disable alpha correction fix when increasing brightness (see ReadMe)
+      --no-browsers              Leave web browsers alone, see ReadMe (tray mode only)
   -h, --help                     Print help
   -V, --version                  Print version
 ```
@@ -97,6 +98,21 @@ Some apps and most games use the Multi-Plane Overlay (MPO) GPU feature to render
 
 Do note that some apps and games will force Independent Flip if it's fullscreen anyway (when nothing obscures the app's window, to be more precise). Disabling MPO might also reduce performance of games.
 
+## Web Browsers
+
+When a page shows HDR or wide gamut content, Edge, Chrome, Brave and Vivaldi convert everything else to HDR by themselves, with the same incorrect curve. DWM never sees the original, so patching DWM does not help and the picture switches between the fixed and the original look.
+
+In Tray Mode the app corrects this too: it changes the curve in the memory of the browser's GPU process to the selected gamma. Files on disk, HDR content and other color spaces are not changed. Regular SDR pages are left to the patched DWM. The original curve is restored when you select sRGB, turn HDR off, exit the app or uncheck "Web Browsers" in the tray menu (or use `--no-browsers`).
+
+The menu item lists the browsers that are being corrected. "failed" means that a browser update changed something the app relies on, or that another tool (like Browser Gamma Fix) is already changing the same browser. The browser is left as it is then.
+
+- Tray Mode has to keep running, because browsers start new GPU processes. Compatibility Mode does not handle browsers.
+- `--nits` and `--brightness` do not apply to what a browser converts by itself.
+- If you use an SDR display next to an HDR one, browser windows on the SDR display can become slightly darker.
+- Reload a page if it still shows the old curve after switching.
+
+To check if the installed version of a browser is supported, run `cargo run --release -p browser_patcher --example browser_curve -- check <path to msedge.dll or chrome.dll>`.
+
 ## Whitelist
 By default, `dwm_eotf_rs` will patch a predefined set of shaders (and an extra set when using `--nits`/`--brightness` without `--no-alpha-fix`). It should cover most use cases, but it's possible to patch all shaders with same patterns with an `-i` flag.
 
@@ -106,7 +122,7 @@ The app can dump DWM's shaders as DXBC files for research purposes. DXBC files c
 These shaders are nested. There are 30 top-level shaders and hundreds inside. Use `--big-shaders` flag to dump only former.
 
 # Known Issues
-- Chromium, NW.js and Electron-based apps (Web browsers, VS Code, RPGM games, etc) also use incorrect curves and will switch back and forth between original and fixed look sometimes. 
+- NW.js and Electron-based apps (VS Code, RPGM games, etc) and browsers that are not listed in [Web Browsers](#web-browsers) also use incorrect curves and will switch back and forth between original and fixed look sometimes. 
   - Setting `--force-color-profile` option (same as `#force-color-profile` in browser flags) to `hdr10` or `scrgb-linear` will remove flicker, but the app will use it's own HDR implementation.
   - Alternatively, set that flag to `srgb` and disable MPO (see section on Multi-Plane Overlay above). This will fix flicker and allow `dwm_eotf_rs` to work at the cost of HDR.
 - As mentioned above, some SDR games bypass DWM regardless of MPO settings (when in fullscreen), so the `dwm_eotf_rs` will not help. Special K is a great app with HDR Retrofit[<sup>3<sup>](https://wiki.special-k.info/en/HDR/Retrofit) feature that includes the fix for this issue. Alternatively, ReShade with Lilium's "SDR TRC Fix"[<sup>4<sup>](https://github.com/EndlesslyFlowering/ReShade_HDR_shaders) shader can be used instead.
@@ -114,3 +130,4 @@ These shaders are nested. There are 30 top-level shaders and hundreds inside. Us
 # Acknowledgements
 - Many thanks to [ledoge](https://github.com/ledoge) for original C implementation.
 - Thanks to 3Dmigoto project for the disassembler/decompiler.
+- Thanks to [Browser Gamma Fix](https://github.com/mrsaliericz/browser-gamma-fix) for the method to find the curve in browsers (see `browser_patcher/NOTICE`).

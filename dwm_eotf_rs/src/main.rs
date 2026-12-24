@@ -13,7 +13,7 @@ use shader_patcher::{
     ShaderPatcher,
     winapi::{kill_process_by_name, obtain_debug_privileges},
 };
-use tracing::{debug, error, info, level_filters::LevelFilter};
+use tracing::{debug, error, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 use windows::Win32::{
     System::Console::GetConsoleWindow,
@@ -53,6 +53,11 @@ fn execute(args: Args) -> Result<()> {
     if let Some(cmd) = &args.command {
         return match cmd {
             Commands::Restore => {
+                info!("Restoring web browsers...");
+                if let Err(err) = browser_patcher::apply_to_running(None) {
+                    warn!("Failed to restore web browsers: {}", err);
+                }
+
                 info!("Enabling MPO (Multi-Plane Overlay)...");
                 set_mpo_state(true)?;
                 kill_dwm()?;

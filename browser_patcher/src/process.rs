@@ -1,0 +1,328 @@
+//! Access to running browser processes.
+
+use std::{ffi::c_void, mem::size_of, path::PathBuf};
+
+use memchr::memmem;
+use windows::Win32::{
+    Foundation::{CloseHandle, HANDLE},
+    System::{
+        Diagnostics::{
+            Debug::{FlushInstructionCache, ReadProcessMemory, WriteProcessMemory},
+            ToolHelp::{
+                CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW,
+                PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPMODULE,
+                TH32CS_SNAPPROCESS,
+            },
+        },
+        Memory::{
+            MEM_COMMIT, MEM_PRIVATE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ,
+            PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
+            VirtualProtectEx, VirtualQueryEx,
+        },
+        Threading::{
+            OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_OPERATION,
+            PROCESS_VM_READ, PROCESS_VM_WRITE,
+        },
+    },
+};
+
+use crate::{
+    Error, Result,
+    analysis::{GAMUT_LEN, SRGB_GAMUT, TRANSFER_LEN, Transfer},
+    patch::Memory,
+};
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtSuspendProcess(process: *mut c_void) -> i32;
+    fn NtResumeProcess(process: *mut c_void) -> i32;
+    fn NtQueryInformationProcess(
+        process: *mut c_void,
+        class: u32,
+        buffer: *mut c_void,
+        len: u32,
+        needed: *mut u32,
+    ) -> i32;
+}
+
+const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+const SCAN_CHUNK: usize = 4 * 1024 * 1024;
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn wide_to_string(wide: &[u16]) -> String {
+    let len = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+    String::from_utf16_lossy(&wide[..len])
+}
+
+/// IDs and executable names of all running processes.
+pub fn list_processes() -> Result<Vec<(u32, String)>> {
+    let snapshot = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }?);
+    let mut entry = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut found = Vec::new();
+    let mut more = unsafe { Process32FirstW(snapshot.0, &mut entry) };
+    while more.is_ok() {
+        found.push((entry.th32ProcessID, wide_to_string(&entry.szExeFile)));
+        more = unsafe { Process32NextW(snapshot.0, &mut entry) };
+    }
+    Ok(found)
+}
+
+pub struct Module {
+    pub base: u64,
+    pub path: PathBuf,
+}
+
+/// Finds a loaded module by file name.
+pub fn find_module(pid: u32, name: &str) -> Result<Module> {
+    let snapshot = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) }?);
+    let mut entry = MODULEENTRY32W {
+        dwSize: size_of::<MODULEENTRY32W>() as u32,
+        ..Default::default()
+    };
+
+    let mut more = unsafe { Module32FirstW(snapshot.0, &mut entry) };
+    while more.is_ok() {
+        if wide_to_string(&entry.szModule).eq_ignore_ascii_case(name) {
+            return Ok(Module {
+                base: entry.modBaseAddr as u64,
+                path: wide_to_string(&entry.szExePath).into(),
+            });
+        }
+        more = unsafe { Module32NextW(snapshot.0, &mut entry) };
+    }
+    Err(Error::ModuleNotLoaded(name.into()))
+}
+
+pub fn command_line(pid: u32) -> Result<String> {
+    let process = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+
+    let mut needed = 0;
+    let query = |buffer: *mut c_void, len: u32, needed: &mut u32| unsafe {
+        NtQueryInformationProcess(
+            process.handle.0.0,
+            PROCESS_COMMAND_LINE_INFORMATION,
+            buffer,
+            len,
+            needed,
+        )
+    };
+    query(std::ptr::null_mut(), 0, &mut needed);
+
+    // The buffer starts with a UNICODE_STRING { u16 len, u16 max, *u16 } that
+    // points behind itself; u64 elements keep it aligned.
+    let mut buffer = vec![0u64; (needed as usize).div_ceil(8).max(2)];
+    let size = (buffer.len() * 8) as u32;
+    let status = query(buffer.as_mut_ptr().cast(), size, &mut needed);
+    if status < 0 {
+        return Err(Error::NtApi(status));
+    }
+
+    let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
+    let len = usize::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+    let start = (buffer[1] as usize).wrapping_sub(buffer.as_ptr() as usize);
+    let text = start
+        .checked_add(len)
+        .and_then(|end| bytes.get(start..end))
+        .ok_or_else(|| Error::Mismatch("command line".into()))?;
+    let wide: Vec<u16> = text
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair))
+        .collect();
+    Ok(String::from_utf16_lossy(&wide))
+}
+
+pub struct Process {
+    handle: OwnedHandle,
+}
+
+/// Resumes the process when dropped, so that no error can leave it frozen.
+pub struct Suspended<'a>(&'a Process);
+
+impl Drop for Suspended<'_> {
+    fn drop(&mut self) {
+        let status = unsafe { NtResumeProcess(self.0.handle.0.0) };
+        if status < 0 {
+            tracing::error!("Failed to resume the browser process: {status:#X}");
+        }
+    }
+}
+
+impl Process {
+    fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> Result<Self> {
+        let handle = OwnedHandle(unsafe { OpenProcess(access, false, pid) }?);
+        Ok(Self { handle })
+    }
+
+    pub fn open_for_patching(pid: u32) -> Result<Self> {
+        Self::open(
+            pid,
+            PROCESS_QUERY_INFORMATION
+                | PROCESS_VM_OPERATION
+                | PROCESS_VM_READ
+                | PROCESS_VM_WRITE
+                | PROCESS_SUSPEND_RESUME,
+        )
+    }
+
+    pub fn suspend(&self) -> Result<Suspended<'_>> {
+        match unsafe { NtSuspendProcess(self.handle.0.0) } {
+            status if status < 0 => Err(Error::NtApi(status)),
+            _ => Ok(Suspended(self)),
+        }
+    }
+
+    pub fn flush_code(&self) -> Result<()> {
+        Ok(unsafe { FlushInstructionCache(self.handle.0, None, 0) }?)
+    }
+
+    fn query(&self, address: u64) -> Option<MEMORY_BASIC_INFORMATION> {
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        let len = unsafe {
+            VirtualQueryEx(
+                self.handle.0,
+                Some(address as *const c_void),
+                &mut info,
+                size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        (len != 0).then_some(info)
+    }
+
+    /// Switches color spaces that were created before the patch to `target`.
+    ///
+    /// Skia keeps the transfer function and the gamut of a color space next to
+    /// each other. Only this complete pair is matched, and only in private
+    /// writable memory, so other data is not affected.
+    pub fn update_color_spaces(&self, stale: &[Transfer], target: &Transfer) -> Result<usize> {
+        const PAIR: usize = TRANSFER_LEN + GAMUT_LEN;
+        let finder = memmem::Finder::new(&SRGB_GAMUT);
+        let mut buffer = vec![0u8; SCAN_CHUNK];
+        let mut found = Vec::new();
+        let mut address = 0u64;
+
+        while let Some(region) = self.query(address) {
+            let base = region.BaseAddress as u64;
+            let end = base + region.RegionSize as u64;
+            if end <= address {
+                break;
+            }
+            address = end;
+
+            let writable = region.Protect == PAGE_READWRITE;
+            if region.State != MEM_COMMIT || region.Type != MEM_PRIVATE || !writable {
+                continue;
+            }
+
+            let mut start = base;
+            while start < end {
+                let len = SCAN_CHUNK.min((end - start) as usize);
+                let chunk = &mut buffer[..len];
+                // Memory can be freed while the browser runs; skip it then.
+                if self.read(start, chunk).is_ok() {
+                    for gamut in finder.find_iter(chunk) {
+                        let Some(at) = gamut.checked_sub(TRANSFER_LEN) else {
+                            continue;
+                        };
+                        if stale.iter().any(|old| chunk[at..gamut] == old[..]) {
+                            found.push(start + at as u64);
+                        }
+                    }
+                }
+                if start + len as u64 >= end {
+                    break;
+                }
+                // Overlap, so that a pair on the border is seen in one piece.
+                start += (len - (PAIR - 1)) as u64;
+            }
+        }
+        if found.is_empty() {
+            return Ok(0);
+        }
+
+        // The search is slow and runs next to the browser, which may have
+        // reused the memory since. Suspended, a second look is reliable.
+        let _suspended = self.suspend()?;
+        let mut updated = 0;
+        for address in found {
+            let mut pair = [0; PAIR];
+            if self.read(address, &mut pair).is_ok()
+                && pair[TRANSFER_LEN..] == SRGB_GAMUT
+                && stale.iter().any(|old| pair[..TRANSFER_LEN] == old[..])
+            {
+                self.write(address, target)?;
+                updated += 1;
+            }
+        }
+        Ok(updated)
+    }
+}
+
+impl Memory for Process {
+    fn read(&self, address: u64, buffer: &mut [u8]) -> Result<()> {
+        // Fails unless everything could be read.
+        Ok(unsafe {
+            ReadProcessMemory(
+                self.handle.0,
+                address as *const c_void,
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                None,
+            )
+        }?)
+    }
+
+    fn write(&self, address: u64, data: &[u8]) -> Result<()> {
+        let target = address as *mut c_void;
+        let info = self
+            .query(address)
+            .ok_or_else(|| Error::Mismatch("memory map".into()))?;
+
+        const EXECUTABLE: PAGE_PROTECTION_FLAGS = PAGE_PROTECTION_FLAGS(
+            PAGE_EXECUTE.0
+                | PAGE_EXECUTE_READ.0
+                | PAGE_EXECUTE_READWRITE.0
+                | PAGE_EXECUTE_WRITECOPY.0,
+        );
+        let wanted = if info.Protect.0 & EXECUTABLE.0 != 0 {
+            PAGE_EXECUTE_READWRITE
+        } else {
+            PAGE_READWRITE
+        };
+
+        let mut old = PAGE_PROTECTION_FLAGS(0);
+        let changed = info.Protect != wanted;
+        if changed {
+            unsafe { VirtualProtectEx(self.handle.0, target, data.len(), wanted, &mut old) }?;
+        }
+
+        let result = unsafe {
+            WriteProcessMemory(
+                self.handle.0,
+                target,
+                data.as_ptr().cast(),
+                data.len(),
+                None,
+            )
+        };
+
+        if changed {
+            let mut ignored = PAGE_PROTECTION_FLAGS(0);
+            unsafe { VirtualProtectEx(self.handle.0, target, data.len(), old, &mut ignored) }?;
+        }
+        Ok(result?)
+    }
+}

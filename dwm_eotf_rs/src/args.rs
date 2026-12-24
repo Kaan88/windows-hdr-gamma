@@ -40,6 +40,10 @@ pub struct Args {
     #[arg(long)]
     pub no_alpha_fix: bool,
 
+    /// Leave web browsers alone, see ReadMe (tray mode only)
+    #[arg(long)]
+    pub no_browsers: bool,
+
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -105,6 +109,10 @@ impl Args {
 
         if self.no_alpha_fix {
             arguments.push("--no-alpha-fix".to_string());
+        }
+
+        if self.no_browsers {
+            arguments.push("--no-browsers".to_string());
         }
 
         arguments.push(format!("{:.3}", self.gamma));
