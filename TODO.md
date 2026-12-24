@@ -33,7 +33,6 @@ display, and reverses this when the exe exits.
 
 ## Open faults (from the audit, none blocking)
 
-- Debug builds can crash on unaligned reads (`dxcontainer.rs:60, 72, 179, 206`).
 - `-c` mode ignores the HDR state; `-i` changes 157 shaders; `--nits` goes
   stale when the SDR brightness slider moves.
 - A few Edge test runs timed out before patching; cause unknown.

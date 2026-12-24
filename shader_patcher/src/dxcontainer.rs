@@ -1,6 +1,6 @@
 use std::{fs, io::Write, path::Path};
 
-use bytemuck::{Pod, Zeroable, cast_slice, checked, from_bytes};
+use bytemuck::{Pod, Zeroable, cast, checked};
 use tracing::{debug, info, trace, warn};
 
 use crate::{
@@ -15,7 +15,8 @@ unsafe extern "C" {
 pub const DXBC_MAGIC: [u8; 4] = *b"DXBC";
 pub const DX_HEADER_SIZE: usize = size_of::<DXContainerHeader>();
 
-#[repr(C)]
+// Nested shaders can start at any byte offset.
+#[repr(C, packed)]
 #[derive(Debug, Copy, Clone, Zeroable, Pod)]
 pub struct DXContainerHeader {
     pub magic: [u8; 4],
@@ -56,8 +57,7 @@ impl<'a> DXContainerViewMut<'a> {
     }
 
     pub fn get_stored_digest(&self) -> u128 {
-        let stored_digest = self.get_header().digest.to_owned();
-        *from_bytes(&stored_digest)
+        u128::from_le_bytes(self.get_header().digest)
     }
 
     pub fn calculate_digest(&self) -> u128 {
@@ -67,17 +67,13 @@ impl<'a> DXContainerViewMut<'a> {
     pub fn fix_checksum(&mut self) -> Option<u128> {
         let hash = self.calculate_digest();
 
-        let dxc_header = self.get_header_mut();
-        let stored_digest = dxc_header.digest.to_owned();
-        let stored_hash: u128 = *from_bytes(&stored_digest);
+        let stored_hash = self.get_stored_digest();
 
         if stored_hash == hash {
             return None;
         }
 
-        for (i, &byte) in hash.to_le_bytes().iter().enumerate() {
-            dxc_header.digest[i] = byte;
-        }
+        self.get_header_mut().digest = hash.to_le_bytes();
 
         Some(stored_hash)
     }
@@ -174,9 +170,9 @@ pub fn dump_shaders(bytes: &[u8], only_big: bool, dir: &Path) -> Result<usize> {
             && bytes[i + 3] == DXBC_MAGIC[3]
         {
             let header_size = DX_HEADER_SIZE;
-            let header: &DXContainerHeader = from_bytes(&bytes[i..(i + header_size)]);
+            let header = DXContainerHeader::from_bytes(&bytes[i..(i + header_size)]);
             let file_size = header.file_size as usize;
-            let hash: u128 = *from_bytes(&header.digest.clone());
+            let hash = u128::from_le_bytes(header.digest);
             let actual_hash = calculate_checksum(&bytes[i..(i + header.file_size as usize)]);
 
             if actual_hash != hash {
@@ -202,6 +198,30 @@ pub fn calculate_checksum(data: &[u8]) -> u128 {
     unsafe {
         CalculateDXBCChecksum(data.as_ptr(), data.len() as u32, &mut digest);
     }
-    let digest: &[u8] = cast_slice(&digest);
-    *from_bytes(digest)
+    u128::from_le_bytes(cast(digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_and_fixes_a_shader_at_an_odd_offset() {
+        let mut words = [0u32; 10];
+        let bytes = bytemuck::bytes_of_mut(&mut words);
+        let raw = &mut bytes[1..37];
+        raw[..4].copy_from_slice(&DXBC_MAGIC);
+        raw[4..20].copy_from_slice(&123u128.to_le_bytes());
+        raw[24..28].copy_from_slice(&36u32.to_le_bytes());
+
+        let header = DXContainerHeader::from_bytes(&raw[..DX_HEADER_SIZE]);
+        assert_eq!(header.file_size as usize, raw.len());
+        let mut shader = DXContainerViewMut::from_raw(raw);
+        assert_eq!(shader.get_stored_digest(), 123);
+        assert_eq!(shader.fix_checksum(), Some(123));
+        assert_eq!(shader.get_stored_digest(), shader.calculate_digest());
+        assert_eq!(shader.fix_checksum(), None);
+        assert_eq!(bytes[0], 0);
+        assert_eq!(bytes[37], 0);
+    }
 }
