@@ -98,6 +98,73 @@ pub fn apply(pid: u32, dll: &str, plans: &mut Plans, gamma: Option<f32>) -> Resu
     Ok(Outcome::Changed { color_spaces })
 }
 
+/// What [`inspect`] found in one GPU process.
+#[derive(Debug)]
+pub struct Inspection {
+    pub pid: u32,
+    pub browser: &'static str,
+    /// The curve its code uses for new color spaces; `None` is the original.
+    pub curve: Result<Option<f32>>,
+    /// Existing BT.709 color spaces by curve (`None` is the original sRGB
+    /// one, text is anything else), with how many there are.
+    pub color_spaces: Vec<(std::result::Result<Option<f32>, String>, usize)>,
+}
+
+/// Looks at the GPU processes of all running browsers. Nothing is written.
+pub fn inspect() -> Result<Vec<Inspection>> {
+    let mut plans = Plans::default();
+    let mut found = Vec::new();
+
+    for (pid, exe) in process::list_processes()? {
+        let Some((_, dll, browser)) = BROWSERS
+            .iter()
+            .find(|(name, ..)| exe.eq_ignore_ascii_case(name))
+        else {
+            continue;
+        };
+        if !process::command_line(pid).is_ok_and(|line| line.contains("--type=gpu-process")) {
+            continue;
+        }
+
+        let mut tally: Vec<(std::result::Result<Option<f32>, String>, usize)> = Vec::new();
+        let curve = (|| {
+            let module = process::find_module(pid, dll)?;
+            let plan = plans.get(&module.path)?;
+            let process = Process::open_for_reading(pid)?;
+
+            process.for_each_color_space(|_, transfer| {
+                let transfer: analysis::Transfer = transfer.try_into().unwrap();
+                let kind = if transfer == analysis::SRGB_TRANSFER {
+                    Ok(None)
+                } else if let Some(gamma) = analysis::parse_pure_gamma(&transfer) {
+                    Ok(Some(gamma))
+                } else {
+                    let numbers: Vec<String> = transfer
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| f32::from_le_bytes(*bytes).to_string())
+                        .collect();
+                    Err(numbers.join(" "))
+                };
+                match tally.iter_mut().find(|(known, _)| *known == kind) {
+                    Some((_, count)) => *count += 1,
+                    None => tally.push((kind, 1)),
+                }
+            });
+            patch::current(&process, module.base, &plan)
+        })();
+
+        found.push(Inspection {
+            pid,
+            browser,
+            curve,
+            color_spaces: tally,
+        });
+    }
+    Ok(found)
+}
+
 type Stamp = (u64, Option<SystemTime>);
 
 /// Analysis results for the DLL files seen so far.

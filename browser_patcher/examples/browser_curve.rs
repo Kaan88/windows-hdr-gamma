@@ -1,6 +1,7 @@
 //! Checks and tests browser support without touching DWM.
 //!
 //! ```text
+//! browser_curve status                       which curve do running browsers use?
 //! browser_curve check <dll>...               is this browser version supported?
 //! browser_curve set <pid> <dll name> <gamma|off>   change one GPU process
 //! browser_curve watch <gamma> <seconds>      change all browsers, then restore
@@ -48,6 +49,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let outcome = apply(pid.parse()?, dll, &mut Plans::default(), gamma)?;
             println!("{outcome:?} in {:.1?}", start.elapsed());
         }
+        ["status"] => {
+            let describe = |curve: &Option<f32>| match curve {
+                Some(gamma) => format!("gamma {gamma}"),
+                None => "original sRGB".to_string(),
+            };
+            let found = browser_patcher::inspect()?;
+            if found.is_empty() {
+                println!("no supported browser is running");
+            }
+            for gpu in found {
+                match &gpu.curve {
+                    Ok(curve) => println!("{} (PID {}): {}", gpu.browser, gpu.pid, describe(curve)),
+                    Err(error) => println!("{} (PID {}): {error}", gpu.browser, gpu.pid),
+                }
+                for (kind, count) in &gpu.color_spaces {
+                    match kind {
+                        Ok(curve) => println!("  {count} color spaces with {}", describe(curve)),
+                        Err(other) => println!("  {count} color spaces with [{other}]"),
+                    }
+                }
+            }
+        }
         ["watch", gamma, seconds] => {
             let watcher = BrowserWatcher::start(|status| println!("{status:?}"));
             watcher.set_gamma(Some(gamma.parse()?));
@@ -56,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("restored");
         }
         _ => println!(
-            "usage: browser_curve check <dll>... | set <pid> <dll name> <gamma|off> | \
+            "usage: browser_curve status | check <dll>... | set <pid> <dll name> <gamma|off> | \
              watch <gamma> <seconds>"
         ),
     }

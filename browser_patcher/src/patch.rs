@@ -116,6 +116,21 @@ pub fn prepare(
     })
 }
 
+/// The curve the module at `base` uses now; `None` is the original one.
+/// Nothing is written.
+pub fn current(memory: &impl Memory, base: u64, plan: &Plan) -> Result<Option<f32>> {
+    if prepare(memory, base, plan, None)?.is_empty() {
+        return Ok(None);
+    }
+
+    let mut slack: Transfer = [0; TRANSFER_LEN];
+    memory.read(base + u64::from(plan.slack_rva), &mut slack)?;
+    match parse_pure_gamma(&slack) {
+        Some(gamma) if prepare(memory, base, plan, Some(gamma))?.is_empty() => Ok(Some(gamma)),
+        _ => Err(Error::Mismatch("partly changed code".into())),
+    }
+}
+
 /// Writes the changes. On failure everything already written is taken back.
 pub fn commit(memory: &impl Memory, changes: &Changes) -> Result<()> {
     for (done, write) in changes.writes.iter().enumerate() {
@@ -207,12 +222,24 @@ mod tests {
         let (memory, plan) = setup();
         let pristine = memory.bytes.borrow().clone();
 
+        assert_eq!(current(&memory, BASE, &plan).unwrap(), None);
+
         let changes = apply(&memory, &plan, Some(2.2)).unwrap();
         assert_eq!(changes.writes.len(), 21);
         assert_eq!(changes.stale, [SRGB_TRANSFER]);
         for site in &plan.sites {
             assert_eq!(memory.site(site), site.redirected(plan.slack_rva));
         }
+        assert_eq!(current(&memory, BASE, &plan).unwrap(), Some(2.2));
+
+        // Half-way between two states is reported, not guessed.
+        let site = &plan.sites[3];
+        let address = BASE + u64::from(site.rva);
+        memory.write(address, &site.original).unwrap();
+        assert!(current(&memory, BASE, &plan).is_err());
+        memory
+            .write(address, &site.redirected(plan.slack_rva))
+            .unwrap();
 
         let changes = apply(&memory, &plan, Some(2.4)).unwrap();
         assert_eq!(changes.writes.len(), 1, "only the curve changes");
@@ -225,6 +252,7 @@ mod tests {
         let code = 0x1000..0x3000;
         assert_eq!(memory.bytes.borrow()[code.clone()], pristine[code]);
         assert!(prepare(&memory, BASE, &plan, None).unwrap().is_empty());
+        assert_eq!(current(&memory, BASE, &plan).unwrap(), None);
     }
 
     #[test]

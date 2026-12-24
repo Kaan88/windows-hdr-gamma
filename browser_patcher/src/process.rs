@@ -48,6 +48,8 @@ unsafe extern "system" {
 
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
 const SCAN_CHUNK: usize = 4 * 1024 * 1024;
+/// A color space as Skia stores it: transfer function, then gamut.
+const PAIR: usize = TRANSFER_LEN + GAMUT_LEN;
 
 struct OwnedHandle(HANDLE);
 
@@ -202,16 +204,19 @@ impl Process {
         (len != 0).then_some(info)
     }
 
-    /// Switches color spaces that were created before the patch to `target`.
+    pub fn open_for_reading(pid: u32) -> Result<Self> {
+        Self::open(pid, PROCESS_QUERY_INFORMATION | PROCESS_VM_READ)
+    }
+
+    /// Calls `visit` with the address and the transfer function of every
+    /// BT.709 color space in private writable memory.
     ///
     /// Skia keeps the transfer function and the gamut of a color space next to
-    /// each other. Only this complete pair is matched, and only in private
-    /// writable memory, so other data is not affected.
-    pub fn update_color_spaces(&self, stale: &[Transfer], target: &Transfer) -> Result<usize> {
-        const PAIR: usize = TRANSFER_LEN + GAMUT_LEN;
+    /// each other. Only this complete pair is matched, so other data is not
+    /// taken for a color space.
+    pub fn for_each_color_space(&self, mut visit: impl FnMut(u64, &[u8])) {
         let finder = memmem::Finder::new(&SRGB_GAMUT);
         let mut buffer = vec![0u8; SCAN_CHUNK];
-        let mut found = Vec::new();
         let mut address = 0u64;
 
         while let Some(region) = self.query(address) {
@@ -237,9 +242,7 @@ impl Process {
                         let Some(at) = gamut.checked_sub(TRANSFER_LEN) else {
                             continue;
                         };
-                        if stale.iter().any(|old| chunk[at..gamut] == old[..]) {
-                            found.push(start + at as u64);
-                        }
+                        visit(start + at as u64, &chunk[at..gamut]);
                     }
                 }
                 if start + len as u64 >= end {
@@ -249,6 +252,16 @@ impl Process {
                 start += (len - (PAIR - 1)) as u64;
             }
         }
+    }
+
+    /// Switches color spaces that were created before the patch to `target`.
+    pub fn update_color_spaces(&self, stale: &[Transfer], target: &Transfer) -> Result<usize> {
+        let mut found = Vec::new();
+        self.for_each_color_space(|address, transfer| {
+            if stale.iter().any(|old| transfer == &old[..]) {
+                found.push(address);
+            }
+        });
         if found.is_empty() {
             return Ok(0);
         }

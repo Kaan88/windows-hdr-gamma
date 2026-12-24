@@ -111,7 +111,7 @@ The menu item lists the browsers that are being corrected. "failed" means that a
 - If you use an SDR display next to an HDR one, browser windows on the SDR display can become slightly darker.
 - Reload a page if it still shows the old curve after switching.
 
-To check if the installed version of a browser is supported, run `cargo run --release -p browser_patcher --example browser_curve -- check <path to msedge.dll or chrome.dll>`.
+To check if the installed version of a browser is supported, run `cargo run --release -p browser_patcher --example browser_curve -- check <path to msedge.dll or chrome.dll>`. With `status` instead of `check ...`, it shows which curve the running browsers use right now, without changing anything.
 
 ## Whitelist
 By default, `dwm_eotf_rs` will patch a predefined set of shaders (and an extra set when using `--nits`/`--brightness` without `--no-alpha-fix`). It should cover most use cases, but it's possible to patch all shaders with same patterns with an `-i` flag.
