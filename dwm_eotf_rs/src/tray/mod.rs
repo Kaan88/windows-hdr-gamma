@@ -361,7 +361,14 @@ impl TrayController {
                 Event::DwmExited(pid) => self.dwm.on_exit(pid, Instant::now()),
                 Event::Retry => self.dwm.retry(Instant::now()),
                 Event::Restore => self.on_restore(),
-                Event::Exit => break,
+                Event::Exit => {
+                    // Nothing of the app stays active after it: the browsers
+                    // are restored when the watcher is dropped, DWM here.
+                    if let Err(err) = self.dwm.restore_if_changed(Instant::now()) {
+                        error!("Failed to restore DWM on exit: {:#}", err);
+                    }
+                    break;
+                }
             };
 
             // The app has to outlive a failure: without it nothing patches DWM

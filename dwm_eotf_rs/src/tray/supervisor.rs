@@ -63,6 +63,15 @@ impl<D: Dwm> Supervisor<D> {
         self.apply(None, now)
     }
 
+    /// Removes the patch if DWM has, or may have, one. Unlike [`Self::set`]
+    /// this does not restart a DWM that the app left as it was.
+    pub fn restore_if_changed(&mut self, now: Instant) -> Result<()> {
+        if self.state == State::Original {
+            return Ok(());
+        }
+        self.set(None, now)
+    }
+
     /// Has to be called when a DWM ended. If it was the patched one, the DWM
     /// that replaces it is patched.
     pub fn on_exit(&mut self, pid: u32, now: Instant) -> Result<()> {
@@ -231,6 +240,27 @@ mod tests {
             ]
         );
         assert_eq!(dwm.retry_at(), None);
+    }
+
+    #[test]
+    fn restores_only_a_dwm_it_changed() {
+        let (mut dwm, now) = supervisor(&[false, false, true]);
+
+        // Nothing was patched: DWM is not restarted.
+        dwm.restore_if_changed(now).unwrap();
+        assert_eq!(calls(&mut dwm), []);
+
+        dwm.set(Some(2.2), now).unwrap();
+        dwm.restore_if_changed(now).unwrap();
+        assert!(!dwm.is_patched());
+        dwm.restore_if_changed(now).unwrap();
+        assert_eq!(calls(&mut dwm), [Call::Patch(2.2, None), Call::Restore]);
+
+        // After a failed change DWM may be patched.
+        assert!(dwm.set(Some(2.2), now).is_err());
+        dwm.restore_if_changed(now).unwrap();
+        assert_eq!(calls(&mut dwm), [Call::Patch(2.2, None), Call::Restore]);
+        assert!(dwm.problem().is_none() && dwm.retry_at().is_none());
     }
 
     #[test]

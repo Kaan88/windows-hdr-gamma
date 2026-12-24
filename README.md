@@ -73,6 +73,8 @@ If something fails, the app keeps running. A failed patch is tried again twice. 
 
 While the app runs in the tray, `dwm_eotf_rs restore` hands its work to it: the app switches to sRGB, the same as selecting "sRGB (Disable)" in the menu, and keeps running.
 
+"Exit" in the menu removes the patch before the app closes, which restarts DWM once, and restores the browsers. Nothing of the app stays active after it. To patch DWM without keeping the app running, use Compatibility Mode.
+
 |||
 |---------------------|---------------------|
 |![](.assets/on.png)|![](.assets/off.png)|
