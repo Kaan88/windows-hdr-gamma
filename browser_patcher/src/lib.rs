@@ -22,10 +22,11 @@ mod process;
 use std::{
     collections::{HashMap, HashSet},
     fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     thread::{self, JoinHandle},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use tracing::{debug, info, warn};
@@ -37,6 +38,12 @@ use process::Process;
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 /// A starting process may not have loaded the browser DLL yet.
 const MAX_ATTEMPTS: u32 = 20;
+/// How long restoring goes on for browsers that are busy, before the app
+/// exits without them.
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(3);
+const SETTLE_INTERVAL: Duration = Duration::from_millis(50);
+/// The DLL of a browser has a few hundred MB.
+const MAX_DLL_SIZE: u64 = 1 << 30;
 
 /// Executable, DLL and display name of the supported browsers.
 const BROWSERS: [(&str, &str, &str); 4] = [
@@ -56,6 +63,8 @@ pub enum Error {
     ModuleNotLoaded(String),
     #[error("the browser is running the code that has to change")]
     Busy,
+    #[error("gamma {0} is not a number above zero")]
+    Gamma(f32),
     #[error("NT API call failed with status {0:#X}")]
     NtApi(i32),
     #[error(transparent)]
@@ -71,7 +80,10 @@ impl Error {
 
     /// Whether trying again with the same process cannot help.
     fn is_final(&self) -> bool {
-        matches!(self, Self::Unsupported(_) | Self::Mismatch(_))
+        matches!(
+            self,
+            Self::Unsupported(_) | Self::Mismatch(_) | Self::Gamma(_)
+        )
     }
 }
 
@@ -92,12 +104,27 @@ pub enum Outcome {
 
 /// Sets the SDR curve of one GPU process; `None` restores the original.
 pub fn apply(pid: u32, dll: &str, plans: &mut Plans, gamma: Option<f32>) -> Result<Outcome> {
+    // A curve that cannot be read back could never be taken out again.
+    if let Some(gamma) = gamma
+        && analysis::parse_pure_gamma(&analysis::pure_gamma(gamma)) != Some(gamma)
+    {
+        return Err(Error::Gamma(gamma));
+    }
+
     let module = process::find_module(pid, dll)?;
     let plan = plans.get(&module.path)?;
     let process = Process::open_for_patching(pid)?;
 
-    if patch::prepare(&process, module.base, &plan, gamma)?.is_empty() {
-        return Ok(Outcome::Unchanged);
+    let pending = patch::prepare(&process, module.base, &plan, gamma)?;
+    if pending.is_empty() {
+        // The code is as wanted, but an earlier try, or an earlier run of the
+        // app, may have ended before the existing color spaces were switched.
+        // What the code says about them is all that is left to go by: a curve
+        // that was replaced by another one before that is not found again.
+        return match process.update_color_spaces(&pending.stale, &pending.target)? {
+            0 => Ok(Outcome::Unchanged),
+            color_spaces => Ok(Outcome::Changed { color_spaces }),
+        };
     }
 
     let changes = {
@@ -194,6 +221,7 @@ fn role_of(command_line: &str) -> Option<Role> {
 pub fn inspect() -> Result<Vec<Inspection>> {
     let mut plans = Plans::default();
     let mut found = Vec::new();
+    let own_session = process::own_session()?;
 
     for (pid, exe) in process::list_processes()? {
         let Some((_, dll, browser)) = BROWSERS
@@ -202,6 +230,9 @@ pub fn inspect() -> Result<Vec<Inspection>> {
         else {
             continue;
         };
+        if process::identity(pid).is_none_or(|(session, _)| session != own_session) {
+            continue;
+        }
 
         let details = match process::command_line(pid).map(|line| role_of(&line)) {
             Ok(Some(Role::Gpu)) => {
@@ -270,7 +301,15 @@ pub struct Plans(HashMap<PathBuf, (Stamp, std::result::Result<Arc<Plan>, String>
 
 impl Plans {
     fn get(&mut self, path: &Path) -> Result<Arc<Plan>> {
+        // The path is that of a process that has the name of a browser, which
+        // any program can have, and the app may have more rights than it.
+        if !process::is_local_file(path) {
+            return Err(Error::unsupported("its DLL is not on a local drive"));
+        }
         let metadata = fs::metadata(path)?;
+        if !metadata.is_file() || metadata.len() > MAX_DLL_SIZE {
+            return Err(Error::unsupported("its DLL is not a file of a usual size"));
+        }
         let stamp = (metadata.len(), metadata.modified().ok());
 
         if let Some((known, result)) = self.0.get(path)
@@ -280,7 +319,16 @@ impl Plans {
         }
 
         debug!("Analyzing `{}`...", path.display());
-        let result = match analyze(&fs::read(path)?) {
+        // The file can have grown since its size was read.
+        let mut image = Vec::with_capacity(metadata.len() as usize);
+        fs::File::open(path)?
+            .take(MAX_DLL_SIZE + 1)
+            .read_to_end(&mut image)?;
+        if image.len() as u64 > MAX_DLL_SIZE {
+            return Err(Error::unsupported("its DLL is not a file of a usual size"));
+        }
+
+        let result = match analyze(&image) {
             Ok(plan) => {
                 info!(
                     "`{}` is supported ({} places to patch, output: {})",
@@ -326,6 +374,8 @@ enum State {
 struct Tracked {
     /// Index into [`BROWSERS`].
     browser: usize,
+    /// When the process started, see [`process::identity`].
+    created: u64,
     /// Not known before the command line could be read.
     role: Option<Role>,
     state: State,
@@ -342,25 +392,20 @@ struct Watcher {
 impl Watcher {
     /// Brings all running browsers to the wanted state.
     fn poll(&mut self, gamma: Option<f32>) -> Result<()> {
-        let running: HashMap<u32, usize> = process::list_processes()?
+        // Other users have browsers of their own, which are theirs to change.
+        // A process whose session cannot be read may be one of them.
+        let own_session = process::own_session()?;
+        let running = process::list_processes()?
             .into_iter()
             .filter_map(|(pid, exe)| {
                 let browser = BROWSERS
                     .iter()
                     .position(|(name, ..)| exe.eq_ignore_ascii_case(name))?;
-                Some((pid, browser))
+                let (session, created) = process::identity(pid)?;
+                (session == own_session).then_some((pid, (browser, created)))
             })
             .collect();
-
-        self.processes
-            .retain(|pid, tracked| running.get(pid) == Some(&tracked.browser));
-        for (pid, browser) in running {
-            self.processes.entry(pid).or_insert(Tracked {
-                browser,
-                role: None,
-                state: State::Pending(0),
-            });
-        }
+        self.track(running);
 
         let new = self.find_roles();
 
@@ -398,6 +443,49 @@ impl Watcher {
             }
         }
         Ok(())
+    }
+
+    /// Takes over the processes that run now, as (browser, start time) by ID.
+    ///
+    /// What is known about a process that ended must not pass to the next
+    /// one that gets its ID.
+    fn track(&mut self, running: HashMap<u32, (usize, u64)>) {
+        self.processes
+            .retain(|pid, tracked| running.get(pid) == Some(&(tracked.browser, tracked.created)));
+        for (pid, (browser, created)) in running {
+            self.processes.entry(pid).or_insert(Tracked {
+                browser,
+                created,
+                role: None,
+                state: State::Pending(0),
+            });
+        }
+    }
+
+    /// The number of GPU and main processes that are not in the wanted state
+    /// yet and will be tried again.
+    fn unsettled(&self) -> usize {
+        let waiting = |tracked: &&Tracked| {
+            tracked.role.is_some() && matches!(tracked.state, State::Pending(_))
+        };
+        self.processes.values().filter(waiting).count()
+    }
+
+    /// Like [`Self::poll`], until no process is left to change. A browser
+    /// that is busy at the first look is not left as it is that way.
+    fn settle(&mut self, gamma: Option<f32>, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            self.poll(gamma)?;
+            match self.unsettled() {
+                0 => return Ok(()),
+                left if Instant::now() >= deadline => {
+                    warn!("{left} browser processes could not be changed in time");
+                    return Ok(());
+                }
+                _ => thread::sleep(SETTLE_INTERVAL),
+            }
+        }
     }
 
     fn pids_with(&self, role: Role) -> impl Iterator<Item = u32> {
@@ -558,7 +646,7 @@ pub struct Status {
 
 /// Sets the curve of all browsers that are running right now.
 pub fn apply_to_running(gamma: Option<f32>) -> Result<()> {
-    Watcher::default().poll(gamma)
+    Watcher::default().settle(gamma, SETTLE_TIMEOUT)
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -613,7 +701,7 @@ impl BrowserWatcher {
             loop {
                 let request = *thread_shared.request();
                 if request.stop {
-                    if let Err(error) = watcher.poll(None) {
+                    if let Err(error) = watcher.settle(None, SETTLE_TIMEOUT) {
                         warn!("Failed to restore browsers: {error}");
                     }
                     break;
@@ -671,9 +759,99 @@ mod tests {
     fn tracked(browser: usize, role: Role, state: State) -> Tracked {
         Tracked {
             browser,
+            created: 0,
             role: Some(role),
             state,
         }
+    }
+
+    #[test]
+    fn a_new_process_with_an_old_id_starts_over() {
+        let done = State::Done(Some(2.2));
+        let mut watcher = watcher(&[
+            tracked(0, Role::Gpu, done),
+            tracked(0, Role::Main, done),
+            tracked(1, Role::Gpu, done),
+        ]);
+
+        // PID 1 is the same process, 2 another one of the same browser, 3
+        // one of another browser, and 4 is new.
+        watcher.track(HashMap::from([
+            (1, (0, 0)),
+            (2, (0, 7)),
+            (3, (0, 0)),
+            (4, (1, 0)),
+        ]));
+        let state = |pid: u32| {
+            let tracked = watcher.processes[&pid];
+            (tracked.role, tracked.state, tracked.created)
+        };
+        assert_eq!(state(1), (Some(Role::Gpu), done, 0));
+        assert_eq!(state(2), (None, State::Pending(0), 7));
+        assert_eq!(state(3), (None, State::Pending(0), 0));
+        assert_eq!(state(4), (None, State::Pending(0), 0));
+        assert_eq!(watcher.processes[&3].browser, 0);
+
+        // A process that ended is forgotten.
+        watcher.track(HashMap::new());
+        assert!(watcher.processes.is_empty());
+    }
+
+    #[test]
+    fn only_processes_that_will_be_tried_again_are_waited_for() {
+        let unsettled = |processes: &[Tracked]| watcher(processes).unsettled();
+        assert_eq!(unsettled(&[]), 0);
+        assert_eq!(
+            unsettled(&[
+                tracked(0, Role::Gpu, State::Done(None)),
+                tracked(0, Role::Main, State::Failed(None)),
+                tracked(0, Role::Main, State::Ignored),
+            ]),
+            0
+        );
+        assert_eq!(
+            unsettled(&[
+                tracked(0, Role::Gpu, State::Pending(3)),
+                tracked(0, Role::Main, State::Pending(0)),
+                tracked(0, Role::Main, State::Done(None)),
+            ]),
+            2
+        );
+        // What a process is, is not known yet: it was never changed.
+        let unknown = Tracked {
+            role: None,
+            ..tracked(0, Role::Gpu, State::Pending(1))
+        };
+        assert_eq!(unsettled(&[unknown]), 0);
+    }
+
+    #[test]
+    fn refuses_a_gamma_that_could_not_be_taken_out_again() {
+        for gamma in [0.0, -2.2, f32::NAN, f32::INFINITY] {
+            let result = apply(
+                std::process::id(),
+                "x.dll",
+                &mut Plans::default(),
+                Some(gamma),
+            );
+            assert!(matches!(result, Err(Error::Gamma(_))), "{gamma}");
+            assert!(result.unwrap_err().is_final());
+        }
+    }
+
+    #[test]
+    fn reads_only_local_files_of_a_usual_size() {
+        let mut plans = Plans::default();
+        for path in [r"\\localhost\C$\Windows\explorer.exe", r"\\.\NUL", "x.dll"] {
+            let result = plans.get(Path::new(path));
+            assert!(matches!(result, Err(Error::Unsupported(_))), "{path}");
+        }
+        let folder = std::env::var("SystemRoot").unwrap();
+        assert!(matches!(
+            plans.get(Path::new(&folder)),
+            Err(Error::Unsupported(_))
+        ));
+        assert!(plans.0.is_empty());
     }
 
     fn watcher(processes: &[Tracked]) -> Watcher {
@@ -903,6 +1081,28 @@ mod tests {
         assert_eq!(browser.process(Role::Gpu), Some(gpu));
         assert_eq!(browser.process(Role::Main), Some(main));
         assert!(rx.try_iter().all(|status| status.partial.is_empty()));
+
+        // A change that ended after the code, before the existing color
+        // spaces were switched, is completed by the next try.
+        let change_code_only = |plans: &mut Plans, gamma: Option<f32>| {
+            let module = process::find_module(gpu, dll).unwrap();
+            let plan = plans.get(&module.path).unwrap();
+            let process = Process::open_for_patching(gpu).unwrap();
+            let _suspended = process.suspend().unwrap();
+            let changes = patch::prepare(&process, module.base, &plan, gamma).unwrap();
+            assert!(!changes.is_empty());
+            patch::commit(&process, &changes).unwrap();
+            process.flush_code().unwrap();
+        };
+        for gamma in [Some(2.2), None] {
+            change_code_only(plans, gamma);
+            let completed = apply(gpu, dll, plans, gamma).unwrap();
+            assert!(
+                matches!(completed, Outcome::Changed { color_spaces } if color_spaces > 0),
+                "{gamma:?}: {completed:?}"
+            );
+            assert_eq!(apply(gpu, dll, plans, gamma).unwrap(), Outcome::Unchanged);
+        }
     }
 
     #[test]

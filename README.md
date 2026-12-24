@@ -71,6 +71,8 @@ The patch lives in the memory of DWM, so it is lost when DWM is restarted by som
 
 If something fails, the app keeps running. A failed patch is tried again twice. While DWM is not in the selected mode, the icon shows "off" and its tooltip shows the reason.
 
+While the app runs in the tray, `dwm_eotf_rs restore` hands its work to it: the app switches to sRGB, the same as selecting "sRGB (Disable)" in the menu, and keeps running.
+
 |||
 |---------------------|---------------------|
 |![](.assets/on.png)|![](.assets/off.png)|
@@ -106,7 +108,7 @@ Do note that some apps and games will force Independent Flip if it's fullscreen 
 
 When a page shows HDR or wide gamut content, Edge, Chrome, Brave and Vivaldi convert everything else to HDR by themselves, with the same incorrect curve. DWM never sees the original, so patching DWM does not help and the picture switches between the fixed and the original look.
 
-In Tray Mode the app corrects this too, in two steps. It changes the curve in the memory of the browser's GPU process to the selected gamma, and it makes the browser convert every page to HDR by itself, not only pages with HDR content. The browser then never hands SDR pictures to Windows, so the result is the same with and without Multi-Plane Overlay and does not switch when a window gets or loses an overlay. Files on disk, HDR content and other color spaces are not changed. The original behavior is restored when you select sRGB, turn HDR off, exit the app or uncheck "Web Browsers" in the tray menu (or use `--no-browsers`).
+In Tray Mode the app corrects this too, in two steps. It changes the curve in the memory of the browser's GPU process to the selected gamma, and it makes the browser convert every page to HDR by itself, not only pages with HDR content. The browser then never hands SDR pictures to Windows, so the page looks the same with and without Multi-Plane Overlay and does not switch when a window gets or loses an overlay. Files on disk, HDR content and other color spaces are not changed. The original behavior is restored when you select sRGB, turn HDR off, exit the app or uncheck "Web Browsers" in the tray menu (or use `--no-browsers`).
 
 The menu item lists the browsers that are being corrected. "partly" means that only one of the two steps worked: the curve is corrected, but regular SDR pages still go through DWM and can bypass it with Multi-Plane Overlay. "failed" means that a browser update changed something the app relies on, or that another tool (like Browser Gamma Fix) is already changing the same browser. The browser is left as it is then.
 
@@ -114,6 +116,8 @@ The menu item lists the browsers that are being corrected. "partly" means that o
 - `--nits` and `--brightness` do not apply to corrected browsers. They use the "SDR content brightness" setting of Windows.
 - If you use an SDR display next to an HDR one, browser windows on the SDR display can become slightly darker.
 - Reload a page if it still shows the old curve after switching.
+- SDR video can still differ from the page around it. A browser can hand a video to Windows as an overlay of its own, which neither step reaches.
+- Only the browsers of your own Windows session are changed, not those of other users who are logged in.
 
 To check if the installed version of a browser is supported, run `cargo run --release -p browser_patcher --example browser_curve -- check <path to msedge.dll or chrome.dll>`. With `status` instead of `check ...`, it shows which curve the running browsers use right now, without changing anything.
 

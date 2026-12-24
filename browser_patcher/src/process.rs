@@ -1,10 +1,17 @@
 //! Access to running browser processes.
 
-use std::{ffi::c_void, mem::size_of, path::PathBuf};
+use std::{
+    ffi::c_void,
+    mem::size_of,
+    os::windows::ffi::OsStrExt,
+    path::{Component, Path, PathBuf, Prefix},
+    time::{Duration, Instant},
+};
 
 use memchr::memmem;
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM},
+    Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM},
+    Storage::FileSystem::GetDriveTypeW,
     System::{
         Diagnostics::{
             Debug::{
@@ -22,17 +29,20 @@ use windows::Win32::{
             PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_PROTECTION_FLAGS, PAGE_READWRITE,
             VirtualProtectEx, VirtualQueryEx,
         },
+        RemoteDesktop::ProcessIdToSessionId,
         Threading::{
-            OpenProcess, OpenThread, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
-            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME, PROCESS_VM_OPERATION,
-            PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
+            GetCurrentProcessId, GetProcessTimes, OpenProcess, OpenThread, PROCESS_ACCESS_RIGHTS,
+            PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SUSPEND_RESUME,
+            PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, THREAD_GET_CONTEXT,
+            THREAD_QUERY_INFORMATION,
         },
     },
     UI::WindowsAndMessaging::{
         FindWindowExW, GetWindowThreadProcessId, HWND_MESSAGE, SMTO_ABORTIFHUNG,
-        SendMessageTimeoutW, WM_DISPLAYCHANGE,
+        SendMessageTimeoutW, SendNotifyMessageW, WM_DISPLAYCHANGE,
     },
 };
+use windows::core::PCWSTR;
 
 use crate::{
     Error, Result,
@@ -54,6 +64,13 @@ unsafe extern "system" {
 }
 
 const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_RAMDISK: u32 = 6;
+/// How long [`refresh_displays`] waits for answers, for all windows together
+/// and for one of them.
+const REFRESH_BUDGET: Duration = Duration::from_secs(2);
+const REFRESH_WINDOW_MS: u32 = 500;
 const SCAN_CHUNK: usize = 4 * 1024 * 1024;
 /// A color space as Skia stores it: transfer function, then gamut.
 const PAIR: usize = TRANSFER_LEN + GAMUT_LEN;
@@ -86,6 +103,60 @@ pub fn list_processes() -> Result<Vec<(u32, String)>> {
         more = unsafe { Process32NextW(snapshot.0, &mut entry) };
     }
     Ok(found)
+}
+
+fn session_of(pid: u32) -> Option<u32> {
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(pid, &mut session) }
+        .ok()
+        .map(|()| session)
+}
+
+/// The session of this app. Every logged-in user has one.
+pub fn own_session() -> Result<u32> {
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) }?;
+    Ok(session)
+}
+
+/// Session and start time of a process, if they can be read.
+///
+/// Windows gives the ID of a process that ended to a later one. The start
+/// time tells the two apart.
+pub fn identity(pid: u32) -> Option<(u32, u64)> {
+    let session = session_of(pid)?;
+    let process = Process::open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+
+    let mut created = FILETIME::default();
+    let mut unused = [FILETIME::default(); 3];
+    let [exited, kernel, user] = &mut unused;
+    unsafe { GetProcessTimes(process.handle.0, &mut created, exited, kernel, user) }.ok()?;
+    Some((
+        session,
+        u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime),
+    ))
+}
+
+/// Whether the path is a plain path on a drive of this computer, like
+/// `C:\Program Files\...`. Network shares and device paths are not.
+pub fn is_local_file(path: &Path) -> bool {
+    let Some(Component::Prefix(prefix)) = path.components().next() else {
+        return false;
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return false;
+    };
+    if !path.has_root() {
+        return false;
+    }
+
+    let root: Vec<u16> = Path::new(&format!("{}:\\", char::from(letter)))
+        .as_os_str()
+        .encode_wide()
+        .chain([0])
+        .collect();
+    let kind = unsafe { GetDriveTypeW(PCWSTR::from_raw(root.as_ptr())) };
+    matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK)
 }
 
 pub struct Module {
@@ -168,7 +239,12 @@ struct AlignedContext(CONTEXT);
 ///
 /// The window Chromium listens with takes no part in broadcasts, so every
 /// window of the process gets the message, also those without a desktop.
+///
+/// A browser answers within milliseconds. One that does not must not hold up
+/// the others: once the time is used up, the remaining windows get the
+/// message without a wait for their answer.
 pub fn refresh_displays(pid: u32) -> usize {
+    let deadline = Instant::now() + REFRESH_BUDGET;
     let mut delivered = 0;
 
     for parent in [None, Some(HWND_MESSAGE)] {
@@ -185,7 +261,7 @@ pub fn refresh_displays(pid: u32) -> usize {
 
             let mut owner = 0;
             unsafe { GetWindowThreadProcessId(next, Some(&mut owner)) };
-            if owner == pid && send_display_change(next) {
+            if owner == pid && send_display_change(next, deadline) {
                 delivered += 1;
             }
         }
@@ -193,7 +269,15 @@ pub fn refresh_displays(pid: u32) -> usize {
     delivered
 }
 
-fn send_display_change(window: HWND) -> bool {
+fn send_display_change(window: HWND, deadline: Instant) -> bool {
+    let left = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u32;
+    if left == 0 {
+        return unsafe { SendNotifyMessageW(window, WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0)) }
+            .is_ok();
+    }
+
     let sent = unsafe {
         SendMessageTimeoutW(
             window,
@@ -201,7 +285,7 @@ fn send_display_change(window: HWND) -> bool {
             WPARAM(0),
             LPARAM(0),
             SMTO_ABORTIFHUNG,
-            2000,
+            left.min(REFRESH_WINDOW_MS),
             None,
         )
     };
@@ -347,6 +431,10 @@ impl Process {
 
     /// Switches color spaces that were created before the patch to `target`.
     pub fn update_color_spaces(&self, stale: &[Transfer], target: &Transfer) -> Result<usize> {
+        if stale.is_empty() {
+            return Ok(0);
+        }
+
         let mut found = Vec::new();
         self.for_each_color_space(|address, transfer| {
             if stale.iter().any(|old| transfer == &old[..]) {
@@ -428,5 +516,55 @@ impl Memory for Process {
             unsafe { VirtualProtectEx(self.handle.0, target, data.len(), old, &mut ignored) }?;
         }
         Ok(result?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    fn tells_processes_with_the_same_id_apart() {
+        let own = identity(std::process::id()).unwrap();
+        assert_eq!(own.0, own_session().unwrap());
+        assert_eq!(identity(std::process::id()), Some(own), "stays the same");
+
+        let mut child = Command::new("cmd")
+            .args(["/c", "pause"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let other = identity(child.id()).unwrap();
+        assert_eq!(other.0, own.0, "same session");
+        assert!(other.1 > own.1, "started later");
+        child.kill().unwrap();
+        child.wait().unwrap();
+
+        // No process has this ID: IDs are multiples of four.
+        assert_eq!(identity(0xFFFF_FFF3), None);
+    }
+
+    #[test]
+    fn only_plain_paths_on_local_drives_are_local() {
+        let system = std::env::var("SystemRoot").unwrap();
+        assert!(is_local_file(
+            Path::new(&system).join("explorer.exe").as_path()
+        ));
+
+        for path in [
+            r"\\server\share\chrome.dll",
+            r"\\?\C:\Windows\explorer.exe",
+            r"\\.\PhysicalDrive0",
+            r"\\?\UNC\server\share\chrome.dll",
+            r"C:chrome.dll",
+            r"chrome.dll",
+            r"\Windows\explorer.exe",
+            "",
+        ] {
+            assert!(!is_local_file(Path::new(path)), "{path}");
+        }
     }
 }

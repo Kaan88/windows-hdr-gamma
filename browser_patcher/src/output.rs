@@ -44,8 +44,8 @@ const INT3: u8 = 0xCC;
 #[derive(Debug, Clone, PartialEq)]
 pub struct OutputPlan {
     pub helper_rva: u32,
-    /// The instructions of the helper behind its prologue. They have to be
-    /// the same in the process.
+    /// The instructions of the helper behind its prologue, with the jumps
+    /// that join its blocks. They have to be the same in the process.
     pub checks: Vec<(u32, Vec<u8>)>,
     /// The stub in execution order, in padding between functions.
     pub stub: Vec<(u32, Vec<u8>)>,
@@ -56,6 +56,9 @@ pub struct OutputPlan {
 impl OutputPlan {
     /// Code that no thread may be executing while it is changed: the helper
     /// and the stub.
+    ///
+    /// The stub calls the helper, so a thread anywhere in the helper may be
+    /// about to return into the stub.
     pub fn code_ranges(&self) -> Vec<(u32, u32)> {
         let helper = [(self.helper_rva, self.helper_rva + PROLOGUE.len() as u32)];
         let parts = self.checks.iter().chain(&self.stub);
@@ -196,14 +199,16 @@ fn match_helper(code: &Code, entry: u32) -> Option<Vec<(u32, Vec<u8>)>> {
         }
 
         for step in block(label) {
-            // Jumps that only join two places are not part of the model.
+            // Jumps that only join two places are not part of the model, but
+            // they are code of the helper that a thread can be at.
             if !matches!(step, Step::Jmp(_)) {
                 let mut hops = 0;
-                while let Some((target, _)) = code.jmp(rva) {
+                while let Some((target, len)) = code.jmp(rva) {
                     hops += 1;
                     if hops > 4 {
                         return None;
                     }
+                    runs.push((rva, code.bytes(rva, len)));
                     rva = target;
                 }
             }
@@ -669,6 +674,27 @@ pub(crate) mod tests {
         let plan = plan(&image).unwrap();
         assert_eq!(plan.helper_rva, HELPER_RVA);
         assert!(plan.checks.iter().any(|(rva, _)| *rva >= body));
+
+        // No thread may be anywhere in the helper while the detour changes,
+        // also not at the jump that joins its two pieces.
+        let ranges = plan.code_ranges();
+        let covered = |rva: u32| {
+            ranges
+                .iter()
+                .any(|(start, end)| (*start..*end).contains(&rva))
+        };
+        assert!((HELPER_RVA..HELPER_RVA + 19).all(covered));
+        assert!((body..body + HELPER.len() as u32 - 10).all(covered));
+        assert!(!covered(HELPER_RVA + 19) && !covered(body - 1));
+        let join = (HELPER_RVA + 14, image_bytes(&image, HELPER_RVA + 14, 5));
+        assert!(plan.checks.contains(&join));
+    }
+
+    fn image_bytes(image: &Image, rva: u32, len: usize) -> Vec<u8> {
+        let sections = parse_sections(&image.0).unwrap();
+        let text = text_section(&sections).unwrap();
+        let at = (rva - text.rva) as usize;
+        text.raw[at..at + len].to_vec()
     }
 
     #[test]

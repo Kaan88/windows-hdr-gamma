@@ -1,11 +1,30 @@
 const DEFAULT_GAMMA: f32 = 2.2;
 const DEFAULT_WAIT_TIME: f32 = 5.0;
 
+/// A number above zero. Zero, negative numbers, NaN and infinity make no
+/// curve, and a browser that got such a curve could not be restored.
+fn positive(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(value) if value.is_finite() && value > 0.0 => Ok(value),
+        Ok(_) => Err("must be a number above zero".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// A time span in seconds: zero or more.
+fn seconds(text: &str) -> Result<f32, String> {
+    match text.parse::<f32>() {
+        Ok(value) if value.is_finite() && value >= 0.0 => Ok(value),
+        Ok(_) => Err("must be zero or more".into()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[derive(Debug, clap::Parser)]
 #[command(version, about, long_about = None)]
 pub struct Args {
     /// Exponent to use during EOTF patching
-    #[arg(default_value_t = DEFAULT_GAMMA)]
+    #[arg(default_value_t = DEFAULT_GAMMA, value_parser = positive)]
     pub gamma: f32,
 
     /// Patch DWM and exit (disables tray mode)
@@ -17,7 +36,7 @@ pub struct Args {
     pub mpo_state: Option<bool>,
 
     /// Optional target SDR brightness in nits (depends on display setup, see ReadMe)
-    #[arg(short, long)]
+    #[arg(short, long, value_parser = positive)]
     pub nits: Option<f32>,
 
     /// Patch every shader that contains sRGB EOTF or alpha correction patterns
@@ -29,11 +48,11 @@ pub struct Args {
     pub skip_patching: bool,
 
     /// Delay (in seconds) before patching on start (tray mode only)
-    #[arg(short, long, default_value_t = DEFAULT_WAIT_TIME)]
+    #[arg(short, long, default_value_t = DEFAULT_WAIT_TIME, value_parser = seconds)]
     pub wait_time: f32,
 
     /// Optional brightness multiplier (legacy dwm_eotf compatible factor)
-    #[arg(long)]
+    #[arg(long, value_parser = positive)]
     pub brightness: Option<f32>,
 
     /// Disable alpha correction fix when increasing brightness (see ReadMe)
@@ -117,5 +136,32 @@ impl Args {
 
         arguments.push(format!("{:.3}", self.gamma));
         arguments.join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser as _;
+
+    use super::*;
+
+    #[test]
+    fn rejects_numbers_that_make_no_curve() {
+        let parse = |args: &[&str]| Args::try_parse_from([&["dwm_eotf_rs"], args].concat());
+
+        assert_eq!(parse(&[]).unwrap().gamma, DEFAULT_GAMMA);
+        assert_eq!(parse(&["2.4"]).unwrap().gamma, 2.4);
+        for gamma in ["0", "-0", "NaN", "inf", "1e40", "two"] {
+            assert!(parse(&[gamma]).is_err(), "gamma {gamma}");
+        }
+        assert!(parse(&["--", "-2.2"]).is_err());
+
+        assert_eq!(parse(&["-n", "200"]).unwrap().nits, Some(200.0));
+        assert!(parse(&["-n", "0"]).is_err());
+        assert!(parse(&["--brightness", "NaN"]).is_err());
+
+        assert_eq!(parse(&["-w", "0"]).unwrap().wait_time, 0.0);
+        assert!(parse(&["-w", "NaN"]).is_err());
+        assert!(parse(&["-w", "inf"]).is_err());
     }
 }

@@ -11,7 +11,7 @@ use anyhow::{Ok, Result, anyhow};
 use clap::Parser as _;
 use shader_patcher::{
     ShaderPatcher,
-    winapi::{ExitWaiter, kill_process_by_name, obtain_debug_privileges},
+    winapi::{ExitWaiter, kill_process_by_name, obtain_debug_privileges, system_path},
 };
 use tracing::{debug, error, info, level_filters::LevelFilter, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
@@ -25,11 +25,15 @@ use crate::{
     patcher::{SimplePatcher, build_aho_corasick},
     registry::set_mpo_state,
     startup::{register_startup, unregister_startup},
-    tray::run_in_tray,
+    tray::{request_restore, run_in_tray},
 };
 
-const DWM_EXE: &str = "dwm.exe";
 const DWM_DLL: &str = "dwmcore.dll";
+
+/// The DWM of Windows, not any program that is called `dwm.exe`.
+fn dwm_exe() -> Result<String> {
+    Ok(system_path("dwm.exe")?)
+}
 
 fn main() {
     tracing_subscriber::registry()
@@ -53,13 +57,21 @@ fn execute(args: Args) -> Result<()> {
     if let Some(cmd) = &args.command {
         return match cmd {
             Commands::Restore => {
+                info!("Enabling MPO (Multi-Plane Overlay)...");
+                set_mpo_state(true)?;
+
+                // A running tray app would patch the new DWM again, and would
+                // not know that its browsers were restored. It has to do it.
+                if request_restore() {
+                    info!("The running tray app restores DWM and the web browsers");
+                    return Ok(());
+                }
+
                 info!("Restoring web browsers...");
                 if let Err(err) = browser_patcher::apply_to_running(None) {
                     warn!("Failed to restore web browsers: {}", err);
                 }
 
-                info!("Enabling MPO (Multi-Plane Overlay)...");
-                set_mpo_state(true)?;
                 kill_dwm()?;
                 Ok(())
             }
@@ -114,7 +126,8 @@ fn dump_shaders(path: &Path, only_big: bool) -> Result<()> {
     obtain_debug_privileges()?;
 
     info!("Dumping shaders to `{}`...", path.to_string_lossy());
-    let n = ShaderPatcher::open_restarted(DWM_EXE, DWM_DLL)?.execute_shader_dump(path, only_big)?;
+    let n =
+        ShaderPatcher::open_restarted(&dwm_exe()?, DWM_DLL)?.execute_shader_dump(path, only_big)?;
     info!("{} shaders were dumped", n);
     Ok(())
 }
@@ -122,8 +135,9 @@ fn dump_shaders(path: &Path, only_big: bool) -> Result<()> {
 fn kill_dwm() -> Result<()> {
     // Also needed to tell the DWM of this session from those of other users.
     obtain_debug_privileges()?;
-    let pid = kill_process_by_name(DWM_EXE)?;
-    info!("Killed `{}` process with PID {}", DWM_EXE, pid);
+    let exe = dwm_exe()?;
+    let pid = kill_process_by_name(&exe)?;
+    info!("Killed `{}` process with PID {}", exe, pid);
     Ok(())
 }
 
@@ -135,19 +149,20 @@ fn patch_dwm(patcher: &SimplePatcher, successor_of: Option<u32>) -> Result<ExitW
     info!("Obtaining/renewing debugging privileges...");
     obtain_debug_privileges()?;
 
+    let exe = dwm_exe()?;
     let mut dwm = match successor_of {
         Some(old_pid) => {
-            let dwm = ShaderPatcher::open_successor(DWM_EXE, DWM_DLL, old_pid)?;
+            let dwm = ShaderPatcher::open_successor(&exe, DWM_DLL, old_pid)?;
             if dwm.is_fresh() {
                 dwm
             } else {
                 // Only a DWM that is caught while it starts is known to take the patch.
                 info!("The new DWM is running already, restarting it...");
                 drop(dwm);
-                ShaderPatcher::open_restarted(DWM_EXE, DWM_DLL)?
+                ShaderPatcher::open_restarted(&exe, DWM_DLL)?
             }
         }
-        None => ShaderPatcher::open_restarted(DWM_EXE, DWM_DLL)?,
+        None => ShaderPatcher::open_restarted(&exe, DWM_DLL)?,
     };
 
     match dwm.execute_patching(patcher)? {

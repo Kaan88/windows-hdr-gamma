@@ -5,6 +5,7 @@ pub mod winapi;
 use std::ffi::c_void;
 use std::iter::repeat_n;
 use std::path::Path;
+use std::time::Instant;
 
 use windows::Win32::System::Memory::PAGE_READWRITE;
 use winsafe::MEMORY_BASIC_INFORMATION;
@@ -16,8 +17,8 @@ use tracing::{debug, info, warn};
 use crate::dxcontainer::{dump_shaders, patch_recursive};
 use crate::error::{Error, Result};
 use crate::winapi::{
-    ExitWaiter, kill_process_by_name, pid_by_name, resume_process, set_memprotect, suspend_process,
-    wait_module_counted, wait_new_pid_by_name, wait_pid_by_name,
+    ExitWaiter, WAIT_TIMEOUT, kill_process_by_name, pid_by_name, resume_process, set_memprotect,
+    suspend_process, wait_module_fresh, wait_new_pid_until, wait_pid_by_name,
 };
 
 pub trait BinaryPatcher {
@@ -63,19 +64,30 @@ impl ShaderPatcher {
     /// Opens the process that replaces `old_pid`, which has ended or is about
     /// to. Nothing is killed.
     pub fn open_successor(exe: &str, module: &str, old_pid: u32) -> Result<Self> {
-        let new_pid = wait_new_pid_by_name(exe, old_pid)?;
+        // One limit for the process and its module, so that the wait for a
+        // DWM that does not come back stays short.
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        let new_pid = wait_new_pid_until(exe, old_pid, deadline)?;
         info!("Found `{}` process with PID {}", exe, new_pid);
-        Self::load(new_pid, module)
+        Self::load_until(new_pid, module, deadline)
     }
 
     pub fn load(pid: u32, module_name: &str) -> Result<Self> {
-        let ((module_addr, module_size), looks) = wait_module_counted(module_name, pid)?;
-        debug!("`{}` was found at look {}", module_name, looks);
+        Self::load_until(pid, module_name, Instant::now() + WAIT_TIMEOUT)
+    }
+
+    fn load_until(pid: u32, module_name: &str, deadline: Instant) -> Result<Self> {
+        let ((module_addr, module_size), fresh) = wait_module_fresh(module_name, pid, deadline)?;
+        debug!(
+            "`{}` was found, loaded {}",
+            module_name,
+            if fresh { "just now" } else { "earlier" }
+        );
 
         Ok(Self {
             hprocess: HPROCESS::OpenProcess(PROCESS::ALL_ACCESS, false, pid)?,
             pid,
-            fresh: looks > 1,
+            fresh,
             module_addr,
             module_size,
             page_infos: vec![],

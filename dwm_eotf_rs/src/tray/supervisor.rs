@@ -124,15 +124,19 @@ impl<D: Dwm> Supervisor<D> {
     fn apply(&mut self, successor_of: Option<u32>, now: Instant) -> Result<()> {
         self.retry_at = None;
 
+        // A change can take many seconds. The pause before a retry and the
+        // age of a patch count from its end.
+        let started = Instant::now();
         let result = match self.wanted {
-            Some(gamma) => self
-                .dwm
-                .patch(gamma, successor_of)
-                .map(|pid| State::Patched { pid, since: now }),
-            None => self.dwm.restore().map(|()| State::Original),
+            Some(gamma) => self.dwm.patch(gamma, successor_of).map(Some),
+            None => self.dwm.restore().map(|()| None),
         };
+        let now = now + started.elapsed();
 
-        match result {
+        match result.map(|patched| match patched {
+            Some(pid) => State::Patched { pid, since: now },
+            None => State::Original,
+        }) {
             Ok(state) => {
                 self.state = state;
                 Ok(())
@@ -166,10 +170,13 @@ mod tests {
         calls: Vec<Call>,
         failures: VecDeque<bool>,
         patched: u32,
+        /// How long every change takes.
+        takes: Duration,
     }
 
     impl Fake {
         fn result(&mut self) -> Result<()> {
+            std::thread::sleep(self.takes);
             match self.failures.pop_front() {
                 Some(true) => Err(anyhow!("simulated failure")),
                 _ => Ok(()),
@@ -289,7 +296,7 @@ mod tests {
         dwm.set(Some(2.2), now).unwrap();
 
         for pid in 100..110 {
-            now += STABLE_AFTER;
+            now += STABLE_AFTER + SECOND;
             dwm.on_exit(pid, now).unwrap();
             assert!(dwm.is_patched());
         }
@@ -302,7 +309,7 @@ mod tests {
         assert!(dwm.set(Some(2.2), now).is_err());
         assert_eq!(dwm.problem(), Some("simulated failure"));
         let at = dwm.retry_at().unwrap();
-        assert_eq!(at, now + RETRY_DELAY);
+        assert!((now + RETRY_DELAY..now + RETRY_DELAY + SECOND).contains(&at));
 
         // Too early: nothing happens.
         dwm.retry(now + SECOND).unwrap();
@@ -314,6 +321,25 @@ mod tests {
         assert!(dwm.is_patched() && dwm.problem().is_none());
         assert_eq!(dwm.retry_at(), None);
         assert_eq!(calls(&mut dwm).len(), 3);
+    }
+
+    #[test]
+    fn a_slow_change_counts_from_its_end() {
+        let takes = Duration::from_millis(60);
+        let (mut dwm, now) = supervisor(&[true, false]);
+        dwm.dwm.takes = takes;
+
+        // The pause before the next try is not used up by the failed one.
+        assert!(dwm.set(Some(2.2), now).is_err());
+        let at = dwm.retry_at().unwrap();
+        assert!(at >= now + takes + RETRY_DELAY);
+
+        // A patch is as old as the time since it was made, so this one, the
+        // second try, did not run long enough to start counting anew.
+        dwm.retry(at).unwrap();
+        dwm.dwm.takes = Duration::ZERO;
+        dwm.on_exit(100, at + STABLE_AFTER).unwrap();
+        assert!(dwm.on_exit(101, at + STABLE_AFTER).is_err());
     }
 
     #[test]

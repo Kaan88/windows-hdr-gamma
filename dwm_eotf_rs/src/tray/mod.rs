@@ -14,7 +14,13 @@ use std::{
 };
 use tracing::{debug, error, info, warn};
 use trayicon::*;
-use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageA, GetMessageA, TranslateMessage};
+use windows::Win32::{
+    Foundation::{LPARAM, WPARAM},
+    System::Threading::GetCurrentThreadId,
+    UI::WindowsAndMessaging::{
+        DispatchMessageA, GetMessageA, PostThreadMessageW, TranslateMessage, WM_QUIT,
+    },
+};
 
 use crate::{
     args::Args,
@@ -27,6 +33,8 @@ use crate::{
     },
     winapi,
 };
+
+pub use listener::request_restore;
 
 static ICON_ON: &[u8] = include_bytes!("../../icons/on.ico");
 static ICON_OFF: &[u8] = include_bytes!("../../icons/off.ico");
@@ -47,6 +55,17 @@ enum Event {
     DwmExited(u32),
     /// A failed change of DWM is due for another try.
     Retry,
+    /// `dwm_eotf_rs restore` was run.
+    Restore,
+}
+
+/// Ends the message loop of a thread when dropped, also by a panic.
+struct QuitOnDrop(u32);
+
+impl Drop for QuitOnDrop {
+    fn drop(&mut self) {
+        let _ = unsafe { PostThreadMessageW(self.0, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 const TOOLTIP: &str = "dwm_eotf_rs";
@@ -280,6 +299,17 @@ impl TrayController {
         Ok(())
     }
 
+    /// `restore` has set Multi-Plane Overlay already. What is left to do is
+    /// the same as selecting sRGB.
+    fn on_restore(&mut self) -> Result<()> {
+        info!("Restoring on request of the `restore` command...");
+        match registry::is_mpo_enabled() {
+            Ok(mpo) => self.state.mpo = mpo,
+            Err(err) => warn!("Failed to read the Multi-Plane Overlay setting: {}", err),
+        }
+        self.on_set_srgb()
+    }
+
     fn on_display_change(&mut self) -> Result<()> {
         let sdr = !winapi::is_hdr_active()?;
 
@@ -330,6 +360,7 @@ impl TrayController {
                 Event::DisplayChange => self.on_display_change(),
                 Event::DwmExited(pid) => self.dwm.on_exit(pid, Instant::now()),
                 Event::Retry => self.dwm.retry(Instant::now()),
+                Event::Restore => self.on_restore(),
                 Event::Exit => break,
             };
 
@@ -394,7 +425,7 @@ pub fn run_in_tray(args: Args) -> Result<()> {
         .menu(tray_state.build_menu())
         .build()?;
 
-    let mut tray_controller = TrayController {
+    let tray_controller = TrayController {
         state: tray_state,
         tray_icon,
         rx,
@@ -410,7 +441,15 @@ pub fn run_in_tray(args: Args) -> Result<()> {
         }),
     };
 
-    let thread_jh = std::thread::spawn(move || tray_controller.run());
+    // The loop below only looks at the thread when a message arrives, and
+    // none may arrive after the menu closed. The thread ends the loop itself,
+    // after everything it owns is gone and the browsers are restored.
+    let main_thread = unsafe { GetCurrentThreadId() };
+    let thread_jh = std::thread::spawn(move || {
+        let _quit = QuitOnDrop(main_thread);
+        let mut tray_controller = tray_controller;
+        tray_controller.run();
+    });
 
     let mut lpmsg = MaybeUninit::uninit();
 
@@ -425,6 +464,51 @@ pub fn run_in_tray(args: Args) -> Result<()> {
         }
     }
 
-    thread_jh.join().expect("failed to join tray thread");
-    Ok(())
+    thread_jh
+        .join()
+        .map_err(|_| anyhow::anyhow!("the tray thread stopped unexpectedly"))
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PeekMessageA};
+
+    use super::*;
+
+    /// A thread with a message loop that reports when the loop ended.
+    fn message_loop() -> (u32, Receiver<()>) {
+        let (id_tx, id_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+
+        std::thread::spawn(move || {
+            let mut message = MaybeUninit::uninit();
+            unsafe {
+                // Gives the thread its message queue.
+                let _ = PeekMessageA(message.as_mut_ptr(), None, 0, 0, PM_NOREMOVE);
+                id_tx.send(GetCurrentThreadId()).unwrap();
+                while GetMessageA(message.as_mut_ptr(), None, 0, 0).0 > 0 {}
+            }
+            done_tx.send(()).unwrap();
+        });
+        (id_rx.recv().unwrap(), done_rx)
+    }
+
+    #[test]
+    fn the_message_loop_ends_with_the_tray_thread() {
+        let wait = Duration::from_secs(10);
+
+        let (thread, ended) = message_loop();
+        assert!(ended.recv_timeout(Duration::from_millis(200)).is_err());
+        std::thread::spawn(move || drop(QuitOnDrop(thread)));
+        assert!(ended.recv_timeout(wait).is_ok(), "the loop went on");
+
+        // Also when the thread does not end the way it should.
+        let (thread, ended) = message_loop();
+        let panicked = std::thread::spawn(move || {
+            let _quit = QuitOnDrop(thread);
+            panic!("simulated failure of the tray thread");
+        });
+        assert!(panicked.join().is_err());
+        assert!(ended.recv_timeout(wait).is_ok(), "the loop went on");
+    }
 }

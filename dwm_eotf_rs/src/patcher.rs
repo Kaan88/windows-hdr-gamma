@@ -84,12 +84,13 @@ impl<'a> SimplePatcher<'a> {
         ignore_whitelist: bool,
         no_alpha_fix: bool,
     ) -> Self {
-        if gamma <= 0.0 {
+        // Written this way, NaN is caught too.
+        if !(gamma.is_finite() && gamma > 0.0) {
             warn!("Gamma must be positive, defaulting to 2.2!");
             gamma = 2.2;
         }
 
-        if brightness <= 0.0 {
+        if !(brightness.is_finite() && brightness > 0.0) {
             warn!("Brightness must be positive, defaulting to 1.0!");
             brightness = 1.0;
         }
