@@ -83,7 +83,14 @@ pub enum Commands {
     /// Restores original sRGB EOTF and enables Multi-Plane Overlay
     Restore,
 
-    /// Creates a task ('dwm_eotf_rs') that runs the app on user logon
+    /// Stops a running tray instance cleanly and restores DWM and browsers
+    Quit {
+        /// Report whether a running instance was stopped (exit code 10) for installer upgrades
+        #[arg(long, hide = true)]
+        setup: bool,
+    },
+
+    /// Creates a task ('windows-hdr-gamma') that runs the app on user logon
     Schedule,
 
     /// Removes the startup task from Task Scheduler
@@ -91,6 +98,10 @@ pub enum Commands {
         /// Remove the task for all users
         #[arg(short, long)]
         all: bool,
+
+        /// Succeed even if no startup task is registered
+        #[arg(long)]
+        if_present: bool,
     },
 }
 

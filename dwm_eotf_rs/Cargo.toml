@@ -1,18 +1,25 @@
 [package]
 name = "dwm_eotf_rs"
-authors = ["Sergey Dzhumageldiev"]
-description = "Patches DWM's shaders to use proper EOTF (gamma)"
-version = "0.19.2"
+authors = ["Sergey Dzhumageldiev", "Kaan88"]
+description = "Fixes washed-out SDR colors in Windows 11 HDR by patching DWM and Chromium browsers to gamma 2.2"
+repository = "https://github.com/Kaan88/windows-hdr-gamma"
+version = "0.20.0"
 edition = "2024"
 build = "build.rs"
 license = "MIT"
+
+# Only the launcher gets the administrator manifest. Unit tests live in the library.
+[[bin]]
+name = "windows-hdr-gamma"
+path = "src/main.rs"
+test = false
 
 [dependencies]
 shader_patcher = { path = "../shader_patcher" }
 browser_patcher = { path = "../browser_patcher" }
 tracing = { workspace = true }
 bytemuck = { workspace = true }
-windows = { workspace = true, features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Devices_Display", "Win32_Graphics_Gdi"] }
+windows = { workspace = true, features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Devices_Display", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Registry", "Win32_System_RemoteDesktop", "Win32_System_Threading"] }
 
 aho-corasick = "1.1.5"
 

@@ -45,11 +45,20 @@ pub struct Supervisor<D> {
 
 impl<D: Dwm> Supervisor<D> {
     /// DWM is taken to be unpatched, and is not touched yet.
+    #[cfg(test)]
     pub fn new(dwm: D) -> Self {
+        Self::new_seeded(dwm, None, Instant::now())
+    }
+
+    /// Seeds the initial state when a previous run left the current DWM patched.
+    pub fn new_seeded(dwm: D, existing_patched_pid: Option<u32>, now: Instant) -> Self {
         Self {
             dwm,
             wanted: None,
-            state: State::Original,
+            state: match existing_patched_pid {
+                Some(pid) => State::Patched { pid, since: now },
+                None => State::Original,
+            },
             attempts: 0,
             retry_at: None,
         }
@@ -84,6 +93,10 @@ impl<D: Dwm> Supervisor<D> {
             return Ok(());
         };
         if patched != pid {
+            return Ok(());
+        }
+        if self.wanted.is_none() {
+            self.state = State::Original;
             return Ok(());
         }
 
@@ -405,5 +418,23 @@ mod tests {
                 Call::Patch(2.2, None)
             ]
         );
+    }
+
+    #[test]
+    fn seeded_patched_dwm_is_restored_on_exit_unless_it_already_restarted() {
+        let now = Instant::now();
+        let mut dwm = Supervisor::new_seeded(Fake::default(), Some(4242), now);
+        assert!(dwm.is_patched());
+        dwm.restore_if_changed(now).unwrap();
+        assert!(!dwm.is_patched());
+        assert_eq!(calls(&mut dwm), [Call::Restore]);
+
+        // If the inherited DWM ended on its own while no patch is wanted,
+        // the replacement is already unpatched and must not be killed again.
+        let mut dwm = Supervisor::new_seeded(Fake::default(), Some(4242), now);
+        dwm.on_exit(4242, now + SECOND).unwrap();
+        assert!(!dwm.is_patched());
+        dwm.restore_if_changed(now + SECOND).unwrap();
+        assert_eq!(calls(&mut dwm), []);
     }
 }

@@ -131,6 +131,14 @@ pub fn apply(pid: u32, dll: &str, plans: &mut Plans, gamma: Option<f32>) -> Resu
     } else {
         let guard = process.suspend()?;
         changes = patch::prepare(&process, module.base, &plan, gamma)?;
+        let ranges: Vec<(u64, u64)> = plan
+            .code_ranges()
+            .into_iter()
+            .map(|(start, end)| (module.base + u64::from(start), module.base + u64::from(end)))
+            .collect();
+        if process.is_executing(&ranges)? {
+            return Err(Error::Busy);
+        }
         patch::commit(&process, &changes)?;
         Some(guard)
     };

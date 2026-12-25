@@ -131,11 +131,11 @@ fn is_display_path_hdr_fb(path: &DISPLAYCONFIG_PATH_INFO) -> Result<bool> {
 }
 
 pub fn is_display_path_hdr(path: &DISPLAYCONFIG_PATH_INFO) -> Result<bool> {
-    match get_display_path_acm(&path) {
+    match get_display_path_acm(path) {
         Ok(m) => Ok(m == DISPLAYCONFIG_ADVANCED_COLOR_MODE::Hdr),
         Err(e) => {
             warn!("{}", e);
-            is_display_path_hdr_fb(&path)
+            is_display_path_hdr_fb(path)
         }
     }
 }

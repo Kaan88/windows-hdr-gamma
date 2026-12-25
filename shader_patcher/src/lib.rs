@@ -17,8 +17,9 @@ use tracing::{debug, info, warn};
 use crate::dxcontainer::{dump_shaders, patch_recursive};
 use crate::error::{Error, Result};
 use crate::winapi::{
-    ExitWaiter, WAIT_TIMEOUT, kill_process_by_name, pid_by_name, resume_process, set_memprotect,
-    suspend_process, wait_module_fresh, wait_new_pid_until, wait_pid_by_name,
+    ExitWaiter, WAIT_TIMEOUT, kill_process_holding_handle, pid_by_name, process_created,
+    resume_process, set_memprotect, suspend_process, wait_module_fresh, wait_new_pid_until,
+    wait_pid_by_name,
 };
 
 pub trait BinaryPatcher {
@@ -56,7 +57,7 @@ impl ShaderPatcher {
     }
 
     pub fn open_restarted(exe: &str, module: &str) -> Result<Self> {
-        let killed_pid = kill_process_by_name(exe)?;
+        let (killed_pid, _old_process) = kill_process_holding_handle(exe)?;
         info!("Killed `{}` process with PID {}", exe, killed_pid);
         Self::open_successor(exe, module, killed_pid)
     }
@@ -97,6 +98,10 @@ impl ShaderPatcher {
 
     pub fn pid(&self) -> u32 {
         self.pid
+    }
+
+    pub fn created(&self) -> Result<u64> {
+        process_created(&self.hprocess)
     }
 
     /// Whether the process was caught while it loaded the module. If not, it

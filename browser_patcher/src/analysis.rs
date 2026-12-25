@@ -118,6 +118,24 @@ pub struct Plan {
     pub output: std::result::Result<OutputPlan, String>,
 }
 
+impl Plan {
+    /// Byte spans in `.text` where a suspended thread must not sit while
+    /// sites are redirected, including the gap between paired split loads.
+    pub fn code_ranges(&self) -> Vec<(u32, u32)> {
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for site in &self.sites {
+            let end = site.rva + site.original.len() as u32;
+            match ranges.last_mut() {
+                Some((cluster_start, cluster_end)) if site.rva - *cluster_start <= 24 => {
+                    *cluster_end = (*cluster_end).max(end);
+                }
+                _ => ranges.push((site.rva, end)),
+            }
+        }
+        ranges
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Section<'a> {
     pub name: &'a [u8],
@@ -624,5 +642,20 @@ pub(crate) mod tests {
         assert!(!is_transfer(&transfer([
             0.0, 0.0, 0.0, 0.0, 0.0, 6e-44, 1e-44
         ])));
+    }
+
+    #[test]
+    fn code_ranges_span_both_instructions_of_split_loads() {
+        let mut image = Image::new();
+        for index in 0..20 {
+            image.chrome_site(index, &[0, 12]);
+        }
+        let plan = analyze(&image.0).unwrap();
+        let ranges = plan.code_ranges();
+        assert_eq!(ranges.len(), 20);
+        // Each Chrome cluster has two 7-byte movups instructions back to back.
+        let first = TEXT_RVA;
+        assert_eq!(ranges[0], (first, first + 14));
+        assert!((ranges[0].0..ranges[0].1).contains(&(first + 7)));
     }
 }

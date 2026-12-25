@@ -5,6 +5,7 @@ use aho_corasick::AhoCorasick;
 use anyhow::Result;
 use browser_patcher::{BrowserWatcher, Status};
 use std::{
+    collections::VecDeque,
     mem::MaybeUninit,
     sync::{
         Arc, Mutex, PoisonError,
@@ -14,12 +15,18 @@ use std::{
 };
 use tracing::{debug, error, info, warn};
 use trayicon::*;
-use windows::Win32::{
-    Foundation::{LPARAM, WPARAM},
-    System::Threading::GetCurrentThreadId,
-    UI::WindowsAndMessaging::{
-        DispatchMessageA, GetMessageA, PostThreadMessageW, TranslateMessage, WM_QUIT,
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WPARAM},
+        System::{
+            RemoteDesktop::ProcessIdToSessionId,
+            Threading::{CreateMutexW, GetCurrentThreadId},
+        },
+        UI::WindowsAndMessaging::{
+            DispatchMessageA, GetMessageA, PostThreadMessageW, TranslateMessage, WM_QUIT,
+        },
     },
+    core::PCWSTR,
 };
 
 use crate::{
@@ -34,7 +41,7 @@ use crate::{
     winapi,
 };
 
-pub use listener::request_restore;
+pub use listener::{ExitOutcome, request_exit, request_restore};
 
 static ICON_ON: &[u8] = include_bytes!("../../icons/on.ico");
 static ICON_OFF: &[u8] = include_bytes!("../../icons/off.ico");
@@ -67,7 +74,35 @@ impl Drop for QuitOnDrop {
     }
 }
 
-const TOOLTIP: &str = "dwm_eotf_rs";
+struct InstanceGuard(HANDLE);
+
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn acquire_instance_mutex(name: &str) -> Result<Option<InstanceGuard>> {
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let handle = unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) }?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let _ = unsafe { CloseHandle(handle) };
+        return Ok(None);
+    }
+    Ok(Some(InstanceGuard(handle)))
+}
+
+pub(super) fn single_instance_mutex_name() -> Result<String> {
+    let mut session = 0;
+    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }?;
+    Ok(format!("Local\\DwmEotfRsTrayV1_{session}"))
+}
+
+fn acquire_single_instance() -> Result<Option<InstanceGuard>> {
+    acquire_instance_mutex(&single_instance_mutex_name()?)
+}
+
+const TOOLTIP: &str = "Windows HDR Gamma";
 const HDR_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default)]
@@ -245,22 +280,29 @@ impl TrayController {
 
     /// Brings DWM to the selected mode once the display state is known.
     fn apply(&mut self) -> Result<()> {
-        let gamma = match self.state.mode {
-            Event::SetGamma(_) if self.state.hdr.active.is_none() => return Ok(()),
+        self.apply_mode(false)
+    }
+
+    fn apply_mode(&mut self, force_restart: bool) -> Result<()> {
+        match self.state.mode {
+            Event::SetGamma(_) if self.state.hdr.active.is_none() => Ok(()),
             Event::SetGamma(_) if self.state.hdr.active == Some(false) => {
                 warn!("HDR is disabled, DWM will not be patched!");
-                None
+                if force_restart {
+                    self.dwm.set(None, Instant::now())
+                } else {
+                    self.dwm.restore_if_changed(Instant::now())
+                }
             }
-            Event::SetGamma(gamma) => Some(gamma),
-            _ => None,
-        };
-
-        self.dwm.set(gamma, Instant::now())
+            Event::SetGamma(gamma) => self.dwm.set(Some(gamma), Instant::now()),
+            _ if force_restart => self.dwm.set(None, Instant::now()),
+            _ => self.dwm.restore_if_changed(Instant::now()),
+        }
     }
 
     fn on_set_srgb(&mut self) -> Result<()> {
         self.state.mode = Event::SetSRGB;
-        self.apply()
+        self.apply_mode(true)
     }
 
     fn on_set_gamma(&mut self, gamma: f32) -> Result<()> {
@@ -284,7 +326,7 @@ impl TrayController {
     fn on_toggle_startup(&mut self) -> Result<()> {
         if self.state.reg {
             info!("Removing startup task...");
-            startup::unregister_startup(false)?;
+            startup::unregister_startup(false, false)?;
         } else {
             info!("Scheduling startup task...");
             startup::register_startup(&self.state.args)?;
@@ -308,7 +350,7 @@ impl TrayController {
         self.state.mpo = !self.state.mpo;
 
         // The setting is read by DWM when it starts.
-        self.apply()
+        self.apply_mode(true)
     }
 
     fn on_toggle_browsers(&mut self) -> Result<()> {
@@ -363,9 +405,16 @@ impl TrayController {
     }
 
     pub fn run(&mut self) {
-        std::thread::sleep(Duration::from_secs_f32(self.state.args.wait_time));
+        let Some(mut pending) =
+            wait_for_startup(&self.rx, Duration::from_secs_f32(self.state.args.wait_time))
+        else {
+            if let Err(err) = self.dwm.restore_if_changed(Instant::now()) {
+                error!("Failed to restore DWM on exit: {:#}", err);
+            }
+            return;
+        };
 
-        while let Some(event) = self.next_event() {
+        while let Some(event) = pending.pop_front().or_else(|| self.next_event()) {
             debug!("Processing event `{:?}`", event);
 
             let result = match event {
@@ -381,7 +430,10 @@ impl TrayController {
                     .and_then(|()| self.tray_icon.show_menu())
                     .map_err(Into::into),
                 Event::DisplayChange => self.on_display_change(),
-                Event::DwmExited(pid) => self.dwm.on_exit(pid, Instant::now()),
+                Event::DwmExited(pid) => {
+                    let _ = crate::capture_state::clear(pid);
+                    self.dwm.on_exit(pid, Instant::now())
+                }
                 Event::Retry => self.dwm.retry(Instant::now()),
                 Event::Restore => self.on_restore(),
                 Event::Exit => {
@@ -408,12 +460,56 @@ impl TrayController {
     }
 }
 
+/// Waits for the startup delay while staying responsive to `Event::Exit`.
+/// Returns `None` if an exit was requested (or the channel disconnected) during
+/// the delay; otherwise returns any events buffered during the wait in order.
+fn wait_for_startup(rx: &Receiver<Event>, delay: Duration) -> Option<VecDeque<Event>> {
+    let mut queued = VecDeque::new();
+    let deadline = Instant::now() + delay;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            while let Ok(event) = rx.try_recv() {
+                if event == Event::Exit {
+                    return None;
+                }
+                queued.push_back(event);
+            }
+            return Some(queued);
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(Event::Exit) | Err(RecvTimeoutError::Disconnected) => return None,
+            Ok(event) => queued.push_back(event),
+            Err(RecvTimeoutError::Timeout) => return Some(queued),
+        }
+    }
+}
+
 pub fn run_in_tray(args: Args) -> Result<()> {
+    let Some(_instance) = acquire_single_instance()? else {
+        info!("Windows HDR Gamma is already running in this session");
+        return Ok(());
+    };
+
     info!("Launching in Tray Mode...");
 
     let (tx, rx) = mpsc::channel::<Event>();
     let watcher_tx = tx.clone();
     let dwm_tx = tx.clone();
+
+    let existing_patched_pid = crate::dwm_exe()
+        .ok()
+        .and_then(|exe| crate::capture_state::current_patched_pid(&exe));
+    if let Some(pid) = existing_patched_pid
+        && let Ok(exit) = shader_patcher::winapi::ExitWaiter::open(pid)
+    {
+        let exit_tx = tx.clone();
+        std::thread::spawn(move || {
+            if exit.wait().is_ok() {
+                let _ = exit_tx.send(Event::DwmExited(pid));
+            }
+        });
+    }
 
     tx.send(Event::DisplayChange)?;
     if !args.skip_patching {
@@ -458,7 +554,7 @@ pub fn run_in_tray(args: Args) -> Result<()> {
         state: tray_state,
         tray_icon,
         rx,
-        dwm: Supervisor::new(dwm),
+        dwm: Supervisor::new_seeded(dwm, existing_patched_pid, Instant::now()),
         icon_off: Icon::from_buffer(ICON_OFF, None, None)?,
         icon_on: Icon::from_buffer(ICON_ON, None, None)?,
         tooltip: TOOLTIP.into(),
@@ -578,5 +674,34 @@ mod tests {
         });
         assert!(panicked.join().is_err());
         assert!(ended.recv_timeout(wait).is_ok(), "the loop went on");
+    }
+
+    #[test]
+    fn single_instance_mutex_blocks_second_holder_until_dropped() {
+        let name = format!("Local\\DwmEotfRsTrayTest_{}", std::process::id());
+        let first = acquire_instance_mutex(&name).unwrap();
+        assert!(first.is_some());
+        assert!(acquire_instance_mutex(&name).unwrap().is_none());
+        drop(first);
+        assert!(acquire_instance_mutex(&name).unwrap().is_some());
+    }
+
+    #[test]
+    fn startup_wait_exits_immediately_on_exit_event_and_preserves_order() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(Event::DisplayChange).unwrap();
+        tx.send(Event::SetGamma(2.2)).unwrap();
+        let queued = wait_for_startup(&rx, Duration::from_millis(10)).unwrap();
+        assert_eq!(
+            Vec::from(queued),
+            vec![Event::DisplayChange, Event::SetGamma(2.2)]
+        );
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(Event::DisplayChange).unwrap();
+        tx.send(Event::Exit).unwrap();
+        let start = Instant::now();
+        assert!(wait_for_startup(&rx, Duration::from_secs(10)).is_none());
+        assert!(start.elapsed() < Duration::from_secs(1));
     }
 }

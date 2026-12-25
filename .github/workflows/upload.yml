@@ -1,19 +1,31 @@
-name: Build & Upload Binary
+name: Build & Test
 
 on:
   push:
-    tags:
-      - v[0-9]+.*
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:
-    name: Build & Upload
+    name: Build, Test & Installer
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --release
-      - run: certutil -hashfile ./target/release/dwm_eotf_rs.exe SHA256
-      - run: gh release upload ${{ github.ref_name }} ./target/release/dwm_eotf_rs.exe
-        env:
-            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          components: rustfmt, clippy
+      - shell: pwsh
+        run: |
+          cargo fmt --all --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./scripts/build-installer.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-hdr-gamma-dist
+          path: dist/

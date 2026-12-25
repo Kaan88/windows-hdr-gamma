@@ -26,14 +26,22 @@ pub fn register_startup(args: &Args) -> Result<()> {
 
 /// Deletes the startup task from Task Scheduler.
 /// If `all_users` is false, a user-specific path will be used.
-pub fn unregister_startup(all_users: bool) -> Result<()> {
+/// When `if_present` is true, missing tasks are not treated as an error.
+pub fn unregister_startup(all_users: bool, if_present: bool) -> Result<()> {
+    let flag = if if_present { "$true" } else { "$false" };
     let script = if !all_users {
-        include_str!("../scripts/unregister_task.ps1")
+        format!(
+            include_str!("../scripts/unregister_task.ps1"),
+            INPUT_if_present = flag
+        )
     } else {
-        include_str!("../scripts/unregister_all_tasks.ps1")
+        format!(
+            include_str!("../scripts/unregister_all_tasks.ps1"),
+            INPUT_if_present = flag
+        )
     };
 
-    let output = run_ps_script(script)?;
+    let output = run_ps_script(&script)?;
 
     if !output.status.success() {
         return Err(anyhow!(

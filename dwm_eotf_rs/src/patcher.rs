@@ -1,3 +1,5 @@
+use std::cell::Cell;
+
 use aho_corasick::{AhoCorasick, MatchKind};
 use anyhow::Result;
 use bytemuck::{cast, cast_slice};
@@ -74,6 +76,9 @@ pub struct SimplePatcher<'a> {
     aho: &'a AhoCorasick,
     replacements: [[u8; 16]; 12],
     ignore_whitelist: bool,
+    gamma: f32,
+    brightness: f32,
+    curve_applied: Cell<bool>,
 }
 
 impl<'a> SimplePatcher<'a> {
@@ -134,7 +139,18 @@ impl<'a> SimplePatcher<'a> {
             aho,
             replacements,
             ignore_whitelist,
+            gamma,
+            brightness,
+            curve_applied: Cell::new(false),
         }
+    }
+
+    // Each DWM patch attempt gets its own SimplePatcher. An alpha-only
+    // replacement must not tell capture tools to change transfer functions.
+    pub fn capture_curve(&self) -> Option<(f32, f32)> {
+        self.curve_applied
+            .get()
+            .then_some((self.gamma, self.brightness))
     }
 }
 
@@ -153,6 +169,14 @@ impl<'a> BinaryPatcher for SimplePatcher<'a> {
             return Err(Error::ReplLenChange);
         }
 
+        if !self.curve_applied.get()
+            && self
+                .aho
+                .find_iter(&*data)
+                .any(|m| m.pattern().as_usize() < 4 && data[m.range()] != patched[m.range()])
+        {
+            self.curve_applied.set(true);
+        }
         data.copy_from_slice(&patched);
         Ok(true)
     }
@@ -164,4 +188,27 @@ pub fn build_aho_corasick() -> Result<AhoCorasick> {
     Ok(AhoCorasick::builder()
         .match_kind(MatchKind::LeftmostLongest)
         .build(patterns)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_changed_transfer_constants_enable_capture_metadata() {
+        let aho = build_aho_corasick().unwrap();
+        let patcher = SimplePatcher::new(&aho, f32::NAN, 1.5, false, false);
+        let mut alpha: [u8; 16] = cast(ORIGINAL_PATTERNS[4]);
+        assert!(
+            patcher
+                .patch(&mut alpha, ALPHA_CORRECT_WHITELIST[0])
+                .unwrap()
+        );
+        assert_eq!(patcher.capture_curve(), None);
+        let mut transfer: [u8; 16] = cast(ORIGINAL_PATTERNS[0]);
+        assert!(!patcher.patch(&mut transfer, 0).unwrap());
+        assert_eq!(patcher.capture_curve(), None);
+        assert!(patcher.patch(&mut transfer, SDR2HDR_WHITELIST[0]).unwrap());
+        assert_eq!(patcher.capture_curve(), Some((2.2, 1.5)));
+    }
 }

@@ -10,7 +10,7 @@ license = "MIT"
 thiserror = { workspace = true }
 tracing = { workspace = true }
 bytemuck = { workspace = true, features = ["derive"] }
-windows = { workspace = true, features = ["Win32_System_Memory", "Win32_System_RemoteDesktop"] }
+windows = { workspace = true, features = ["Win32_System_Memory", "Win32_System_RemoteDesktop", "Win32_System_Threading"] }
 winsafe = { version = "0.0.29", features = ["advapi"] }
 
 [build-dependencies]

@@ -52,8 +52,9 @@ display, and reverses this when the exe exits.
   255), because the browser now always presents as HDR. Not repairable after
   the fact; such tools need floating-point capture for the browser.
 - Not measured with `--nits` or `--brightness` set.
-- Planned: publish gamma, brightness and DWM's process ID in a volatile `HKLM`
-  key for capture tools (mdcap) to read.
+- Capture state is published as one volatile HKLM value per session. mdcap
+  checks the DWM PID and creation time before using it. Live verification with
+  the new builds is still needed; see mdcap's README for its manual override.
 
 ## Not tested
 

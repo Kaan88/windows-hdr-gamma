@@ -412,25 +412,14 @@ impl Process {
                 continue;
             }
 
-            let mut start = base;
-            while start < end {
-                let len = SCAN_CHUNK.min((end - start) as usize);
-                let chunk = &mut buffer[..len];
-                // Memory can be freed while the browser runs; skip it then.
-                if self.read(start, chunk).is_ok() {
-                    for gamut in finder.find_iter(chunk) {
-                        let Some(at) = gamut.checked_sub(TRANSFER_LEN) else {
-                            continue;
-                        };
-                        visit(start + at as u64, &chunk[at..gamut]);
-                    }
-                }
-                if start + len as u64 >= end {
-                    break;
-                }
-                // Overlap, so that a pair on the border is seen in one piece.
-                start += (len - (PAIR - 1)) as u64;
-            }
+            scan_region(
+                base,
+                end,
+                &finder,
+                &mut buffer,
+                |at, slice| self.read(at, slice).is_ok(),
+                &mut visit,
+            );
         }
     }
 
@@ -465,6 +454,65 @@ impl Process {
             }
         }
         Ok(updated)
+    }
+}
+
+fn visit_pairs(
+    finder: &memmem::Finder<'_>,
+    base: u64,
+    bytes: &[u8],
+    visit: &mut impl FnMut(u64, &[u8]),
+) {
+    for gamut in finder.find_iter(bytes) {
+        if let Some(at) = gamut.checked_sub(TRANSFER_LEN) {
+            visit(base + at as u64, &bytes[at..gamut]);
+        }
+    }
+}
+
+/// Scans `[base, end)` in chunks the size of `buffer`, falling back to 4 KiB
+/// pages when a page inside a chunk was freed while the live process ran.
+fn scan_region(
+    base: u64,
+    end: u64,
+    finder: &memmem::Finder<'_>,
+    buffer: &mut [u8],
+    mut read: impl FnMut(u64, &mut [u8]) -> bool,
+    visit: &mut impl FnMut(u64, &[u8]),
+) {
+    const PAGE: usize = 4096;
+    let chunk_max = buffer.len();
+    let mut start = base;
+
+    while start < end {
+        let len = chunk_max.min((end - start) as usize);
+        if read(start, &mut buffer[..len]) {
+            visit_pairs(finder, start, &buffer[..len], visit);
+        } else {
+            let chunk_end = start + len as u64;
+            let mut page_buf = [0u8; PAGE + PAIR - 1];
+            let mut carry = 0usize;
+            let mut page = start;
+            while page < chunk_end {
+                let to_page_boundary = PAGE - (page as usize & (PAGE - 1));
+                let step = to_page_boundary.min((chunk_end - page) as usize);
+                if read(page, &mut page_buf[carry..carry + step]) {
+                    let total = carry + step;
+                    visit_pairs(finder, page - carry as u64, &page_buf[..total], visit);
+                    let next_carry = (PAIR - 1).min(total);
+                    page_buf.copy_within(total - next_carry..total, 0);
+                    carry = next_carry;
+                } else {
+                    carry = 0;
+                }
+                page += step as u64;
+            }
+        }
+        if start + len as u64 >= end {
+            break;
+        }
+        // Overlap, so that a pair on the border is seen in one piece.
+        start += (len - (PAIR - 1)) as u64;
     }
 }
 
@@ -571,5 +619,62 @@ mod tests {
         ] {
             assert!(!is_local_file(Path::new(path)), "{path}");
         }
+    }
+
+    #[test]
+    fn freed_page_inside_a_chunk_does_not_hide_remaining_color_spaces() {
+        use crate::analysis::SRGB_TRANSFER;
+
+        let mut memory = vec![0u8; 4 * 4096];
+        let put_pair = |mem: &mut [u8], at: usize| {
+            mem[at..at + TRANSFER_LEN].copy_from_slice(&SRGB_TRANSFER);
+            mem[at + TRANSFER_LEN..at + PAIR].copy_from_slice(&SRGB_GAMUT);
+        };
+        // Before the freed page (page 0), straddling pages 2..3, and near the end of page 3.
+        let expected = [128usize, 3 * 4096 - 20, 4 * 4096 - PAIR];
+        for at in expected {
+            put_pair(&mut memory, at);
+        }
+        // Also place a pair inside page 1, which will simulate a freed page.
+        put_pair(&mut memory, 4096 + 64);
+
+        // Use a 2-page chunk buffer so the second chunk starts unaligned (overlap = PAIR - 1)
+        // and still aligns its fallback steps to real 4 KiB page boundaries.
+        let finder = memmem::Finder::new(&SRGB_GAMUT);
+        let mut buffer = vec![0u8; 2 * 4096];
+        let base = 0x1000_0000u64;
+        // Free page 2 (inside the second, unaligned chunk).
+        let freed_start = base + 2 * 4096;
+        let freed_end = freed_start + 4096;
+
+        // Place expected pairs in page 0, page 1, and page 3; and one inside freed page 2.
+        memory.fill(0);
+        let expected = [128usize, 4096 + 200, 3 * 4096 + 100, 4 * 4096 - PAIR];
+        for at in expected {
+            put_pair(&mut memory, at);
+        }
+        put_pair(&mut memory, 2 * 4096 + 64);
+
+        let mut found = Vec::new();
+        scan_region(
+            base,
+            base + memory.len() as u64,
+            &finder,
+            &mut buffer,
+            |at, out| {
+                let end = at + out.len() as u64;
+                if at < freed_end && end > freed_start {
+                    return false;
+                }
+                let offset = (at - base) as usize;
+                out.copy_from_slice(&memory[offset..offset + out.len()]);
+                true
+            },
+            &mut |at, transfer| {
+                assert_eq!(transfer, SRGB_TRANSFER);
+                found.push((at - base) as usize);
+            },
+        );
+        assert_eq!(found, expected);
     }
 }

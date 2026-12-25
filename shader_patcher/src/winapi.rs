@@ -10,10 +10,11 @@ use std::{
 };
 
 use windows::Win32::{
-    Foundation::HANDLE,
+    Foundation::{FILETIME, HANDLE},
     System::{
         Memory::{PAGE_PROTECTION_FLAGS, PAGE_READONLY, VirtualProtectEx},
         RemoteDesktop::ProcessIdToSessionId,
+        Threading::GetProcessTimes,
     },
 };
 use winsafe::{
@@ -158,10 +159,30 @@ pub fn pid_by_name(name: &str) -> Result<u32> {
 }
 
 pub fn kill_process_by_name(name: &str) -> Result<u32> {
+    Ok(kill_process_holding_handle(name)?.0)
+}
+
+/// Keeps the handle open so Windows cannot reuse the killed PID before its
+/// replacement has been found.
+pub(crate) fn kill_process_holding_handle(name: &str) -> Result<(u32, CloseHandleGuard<HPROCESS>)> {
     let pid = pid_by_name(name)?;
     let process = HPROCESS::OpenProcess(PROCESS::TERMINATE, false, pid)?;
     process.TerminateProcess(0)?;
-    Ok(pid)
+    Ok((pid, process))
+}
+
+pub(crate) fn process_created(hprocess: &HPROCESS) -> Result<u64> {
+    let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+    unsafe {
+        GetProcessTimes(
+            HANDLE(hprocess.ptr()),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        )
+    }?;
+    Ok((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 pub fn wait_module_by_name_and_pid(name: &str, pid: u32) -> Result<(*mut std::ffi::c_void, u32)> {
